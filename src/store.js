@@ -27,6 +27,20 @@ function readableJsonSql(column) {
   return `(typeof(${column}) = 'text' AND (json_valid(${column}) OR relay_readable_json(${column})))`;
 }
 
+function tryParseJson(value) {
+  try {
+    return JSON.parse(value);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return undefined;
+  }
+}
+
+function readAgentCapabilities(value) {
+  const capabilities = tryParseJson(value);
+  return Array.isArray(capabilities) ? capabilities : [];
+}
+
 function effectiveAgentStatus(agent, cutoff) {
   return agent.status === "online" && agent.last_seen < cutoff ? "offline" : agent.status;
 }
@@ -131,20 +145,13 @@ export class Store {
     });
     // The callback reads legacy text the same way message delivery does, including truncation at NUL.
     this.db.function("relay_message_type_expects_reply", options, (type) => Number(messageTypeExpectsReply(type)));
-    this.db.function("relay_readable_json", options, (value) => {
-      try {
-        JSON.parse(value);
-        return 1;
-      } catch {
-        return 0;
-      }
-    });
+    this.db.function("relay_readable_json", options, (value) => Number(tryParseJson(value) !== undefined));
     // Each row in a pending batch uses the same agent capability list.
     let cachedCapabilityJson;
     let cachedCapabilities;
     this.db.function("relay_supports_job", options, (capabilityJson, agentKind, required, jobKind, workflow, executionMode, legacyPayload) => {
       if (capabilityJson !== cachedCapabilityJson) {
-        cachedCapabilities = JSON.parse(capabilityJson);
+        cachedCapabilities = readAgentCapabilities(capabilityJson);
         cachedCapabilityJson = capabilityJson;
       }
       if (!supportsCapability(cachedCapabilities, required)) return 0;
@@ -231,10 +238,7 @@ export class Store {
       WHERE host_id = ? AND status = 'online' AND last_seen >= ? AND (? IS NULL OR kind = ?)
       ORDER BY last_seen DESC
     `).all(hostId, staleAgentCutoff(), kind, kind);
-    const match = rows.find((row) => {
-      const capabilities = JSON.parse(row.capabilities);
-      return supportsCapability(capabilities, capability);
-    });
+    const match = rows.find((row) => supportsCapability(readAgentCapabilities(row.capabilities), capability));
     return match ? this.#agent(match) : null;
   }
 
@@ -314,7 +318,7 @@ export class Store {
     validateAgentId(recipient, "recipient");
     const rows = this.db.prepare(`
       SELECT * FROM messages
-      WHERE recipient = ?
+      WHERE recipient = ? AND ${readableJsonSql("payload")}
       ORDER BY created_at DESC, rowid DESC
       LIMIT ?
     `).all(recipient, normalizeLimit(limit));
@@ -326,6 +330,7 @@ export class Store {
     const rows = this.db.prepare(`
       SELECT * FROM messages
       WHERE recipient = ? AND status = 'queued' AND ${ADDRESSABLE_MESSAGE_ID}
+        AND ${readableJsonSql("payload")}
       ORDER BY created_at ASC
       LIMIT ?
     `).all(recipient, normalizeLimit(limit));
@@ -342,6 +347,7 @@ export class Store {
     const messages = this.db.prepare(`
       SELECT ${columns} FROM messages
       WHERE recipient = ? AND status IN ('queued', 'delivered') AND ${ADDRESSABLE_MESSAGE_ID}
+        AND ${readableJsonSql("payload")}
       ${replyableFilter}
       ORDER BY created_at ASC
       LIMIT ?
@@ -519,8 +525,8 @@ export class Store {
       id: row.id,
       host_id: row.host_id,
       kind: row.kind,
-      capabilities: JSON.parse(row.capabilities),
-      metadata: JSON.parse(row.metadata),
+      capabilities: readAgentCapabilities(row.capabilities),
+      metadata: normalizeMetadata(tryParseJson(row.metadata)),
       status,
       last_seen: row.last_seen,
       created_at: row.created_at

@@ -13,8 +13,8 @@ import { buildTaskPayload, listWorkflows } from "./workflows.js";
 import { isRetryableRelayError, normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "./http.js";
 
 const TASK_POLL_INTERVAL_MS = 500;
-const TASK_SUBMISSION_TIMEOUT_MS = 60_000;
-const TASK_SUBMISSION_MAX_ATTEMPTS = 2;
+const TASK_POST_TIMEOUT_MS = 60_000;
+const TASK_POST_MAX_ATTEMPTS = 2;
 const TASK_ACTION_VALUE_FLAGS = {
   run: ["requested-by", "target-agent", "source-host", "target-host", "workflow", "prompt", "cwd", "max-attempts", "wait-ms"],
   status: ["job-id"],
@@ -141,12 +141,13 @@ async function runTask(action, options) {
       return;
     }
     if (action === "cancel") {
-      const result = await requestJson(`${server}/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
-        method: "POST",
+      const job = await postJobAction(`${server}/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        jobId,
         headers,
-        body: {}
+        body: {},
+        action: "cancellation"
       });
-      printJob(result.job);
+      printJob(job);
       return;
     }
     const result = action === "status"
@@ -187,7 +188,7 @@ async function runTask(action, options) {
     max_attempts: options.max_attempts === undefined ? undefined : Number(options.max_attempts),
     payload
   };
-  const submitted = await submitTask(server, body, headers);
+  const submitted = await postJobAction(`${server}/v1/jobs`, { jobId: body.id, body, headers, action: "submission" });
   const waitMs = parseWaitMs(options.wait_ms);
   let waited;
   try {
@@ -202,36 +203,37 @@ async function runTask(action, options) {
   printTaskResult(waited, submitted.id);
 }
 
-async function submitTask(server, body, headers) {
+async function postJobAction(url, { jobId, body, headers, action }) {
+  const validStatus = action === "cancellation" ? isTerminal : isJobStatus;
   const controller = new AbortController();
   const { signal } = controller;
-  const timer = setTimeout(() => controller.abort(), TASK_SUBMISSION_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), TASK_POST_TIMEOUT_MS);
   let unconfirmed = false;
   try {
     for (let attempt = 1; ; attempt += 1) {
       try {
-        const result = await requestJson(`${server}/v1/jobs`, { method: "POST", body, headers, signal });
+        const result = await requestJson(url, { method: "POST", body, headers, signal });
         const job = result?.job;
-        if (typeof job?.id === "string" && job.id && job.id !== body.id) {
+        if (typeof job?.id === "string" && job.id && job.id !== jobId) {
           unconfirmed = true;
           throw new Error(`relay returned a receipt for job ${job.id}`);
         }
-        if (job?.id !== body.id || !isJobStatus(job.status)) {
-          throw Object.assign(new Error("relay returned an invalid job submission receipt"), { code: "EINVALIDJSON" });
+        if (job?.id !== jobId || !validStatus(job.status)) {
+          throw Object.assign(new Error(`relay returned an invalid job ${action} receipt`), { code: "EINVALIDJSON" });
         }
         return job;
       } catch (error) {
         const retryable = isRetryableRelayError(error) || error?.code === "EINVALIDJSON";
         unconfirmed ||= retryable || signal.aborted;
-        if (!retryable || signal.aborted || attempt === TASK_SUBMISSION_MAX_ATTEMPTS) throw error;
+        if (!retryable || signal.aborted || attempt === TASK_POST_MAX_ATTEMPTS) throw error;
         const delayMs = Math.max(TASK_POLL_INTERVAL_MS, error.retryAfterMs ?? 0);
-        await timers.setTimeout(Math.min(delayMs, TASK_SUBMISSION_TIMEOUT_MS), undefined, { signal });
+        await timers.setTimeout(Math.min(delayMs, TASK_POST_TIMEOUT_MS), undefined, { signal });
       }
     }
   } catch (error) {
     if (!unconfirmed) throw error;
-    const message = signal.aborted ? "submission timed out" : error.message;
-    throw new Error(`could not confirm submission for job ${body.id}: ${message}`, { cause: error });
+    const message = signal.aborted ? `${action} timed out` : error.message;
+    throw new Error(`could not confirm ${action} for job ${jobId}: ${message}`, { cause: error });
   } finally {
     clearTimeout(timer);
   }

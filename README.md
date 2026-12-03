@@ -109,7 +109,9 @@ Workers request compact live events with `compact=1` on `/v1/events`. Those even
 
 Each worker executes one item at a time while continuing to read events. Every 15 seconds it sends a heartbeat and starts a recovery pass if the previous pass has finished. Heartbeat requests time out after ten seconds, allowing the next scheduled request to retry before the coordinator's 45-second stale threshold. Recovery checks active claims and lists IDs for up to 200 pending messages and 200 jobs. Job status and attempt counts let recovery recognize requeues when the live event is missed. The worker fetches each full record when it delivers a message or claims a job. Slow recovery reads do not delay heartbeat requests. A failed pending read leaves the live event stream open, and later recovery passes retry it. This recovers missed wakeups and drains backlogs larger than one batch. Workers register again after reconnecting or when a heartbeat reports that their registration is missing.
 
-Workers replay jobs that match the capabilities and kind in their current registration. Incompatible jobs and records with unreadable stored JSON stay in the store without taking up the replay batch.
+Workers replay jobs that match the capabilities and kind in their current registration. Incompatible jobs stay in the store without taking up the replay batch. Replay and inbox reads skip records with unreadable stored JSON before applying the limit.
+
+The relay treats unreadable agent capabilities or metadata as empty. The next registration replaces those fields with the worker's current values.
 
 Workers send their identity in the `X-Agent-Id` header. The server checks that header when a worker reads pending work, delivers or acknowledges a message, claims a job, sends a job result, or heartbeats. When `AGENT_RELAY_TOKEN` is set, workers also send the matching bearer token.
 
@@ -166,7 +168,7 @@ node src/cli.js task cancel --server https://mini.example.ts.net --job-id JOB_ID
 
 Cancellation changes the durable job state and sends an event to the target worker. Current workers abort the running task when they receive that event or observe the cancelled state during a heartbeat. On macOS and Linux, cancellation, task timeout, and worker shutdown terminate the subprocess group, escalating to `SIGKILL` after five seconds if it has not exited. Probe cancellation closes its active connection and skips remaining checks.
 
-A cancellation response confirms the stored state. An unreachable or older worker may still be executing, so confirm that it has stopped before repeating work with side effects.
+The CLI can retry an unconfirmed cancellation once within 60 seconds, using the same job ID and requester. A successful response prints the stored terminal state, including when the job had already finished. An unreachable or older worker may still be executing, so confirm that it has stopped before repeating work with side effects.
 
 ## Example network test
 

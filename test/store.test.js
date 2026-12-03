@@ -17,6 +17,35 @@ test("registers agents and selects an online host capability", () => {
   store.close();
 });
 
+test("unreadable agent fields leave healthy workers visible and routable", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.registerAgent({ id: "healthy", hostId: "host", capabilities: ["agent.task"], metadata: { label: "ready" } });
+  store.registerAgent({ id: "unreadable", hostId: "host", capabilities: ["agent.task"] });
+  const message = store.createMessage({ sender: "operator", recipient: "unreadable" });
+  const job = store.createJob({ kind: "agent.task", requiredCapability: "agent.task", requestedBy: "operator", targetAgent: "unreadable" });
+  store.db.exec(`
+    UPDATE agents SET capabilities = '[', metadata = '{' WHERE id = 'unreadable';
+    UPDATE agents SET last_seen = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 second') WHERE id = 'healthy';
+  `);
+
+  assert.deepEqual(store.listAgents().map(({ id, capabilities, metadata }) => ({ id, capabilities, metadata })), [
+    { id: "healthy", capabilities: ["agent.task"], metadata: { label: "ready" } },
+    { id: "unreadable", capabilities: [], metadata: {} }
+  ]);
+  assert.equal(store.findAgentForHost("host", "agent.task").id, "healthy");
+  assert.equal(store.agentSupports("unreadable", "agent.task"), false);
+  assert.deepEqual(store.heartbeat("unreadable").capabilities, []);
+  const pending = () => store.getPendingWork("unreadable", 1, { idsOnly: true, supportedJobsOnly: true });
+  assert.deepEqual(pending(), { messages: [{ id: message.id }], jobs: [] });
+  const raw = store.db.prepare("SELECT capabilities, metadata FROM agents WHERE id = ?").get("unreadable");
+  assert.equal(raw.capabilities, "[");
+  assert.equal(raw.metadata, "{");
+
+  store.registerAgent({ id: "unreadable", hostId: "host", capabilities: ["agent.task"] });
+  assert.deepEqual(pending().jobs, [{ id: job.id }]);
+});
+
 test("persists messages and job lifecycle", () => {
   const store = new Store(":memory:");
   store.registerAgent({ id: "codex@mini", hostId: "mini", kind: "codex" });
@@ -464,6 +493,30 @@ test("legacy IDs cannot fill the worker or MCP pending limits", (t) => {
   assert.equal(store.markMessageDelivered(longLegacyId).status, "delivered");
   assert.ok(store.getMessages("worker", 4).some(({ payload }) => payload.body === "legacy message"));
   assert.equal(store.db.prepare("SELECT count(*) AS count FROM jobs").get().count, 205);
+});
+
+test("unreadable messages cannot block worker replay or MCP inbox reads", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.registerAgent({ id: "worker", hostId: "host", kind: "codex" });
+  const createMessage = (id) => store.createMessage({ id, sender: "operator", recipient: "worker" });
+  for (let i = 0; i < 200; i += 1) createMessage(`unreadable-${i}`);
+  store.db.exec(`UPDATE messages SET payload = '{', created_at = '2001-01-01T00:00:00.000Z'`);
+  const valid = createMessage("deep-message");
+  const nested = `${"[".repeat(1100)}0${"]".repeat(1100)}`;
+  store.db.prepare("UPDATE messages SET payload = ?, created_at = '2001-01-02T00:00:00.000Z' WHERE id = ?")
+    .run(`{"body":${nested}}`, valid.id);
+  createMessage("unreadable-newest");
+  store.db.exec(`UPDATE messages SET payload = '[', created_at = '2001-01-03T00:00:00.000Z' WHERE id = 'unreadable-newest'`);
+
+  const pending = store.getPendingWork("worker", 200, { idsOnly: true, replyableOnly: true, supportedJobsOnly: true });
+  assert.equal(pending.messages.length, 1);
+  assert.deepEqual(pending.messages, [{ id: valid.id }]);
+  assert.deepEqual(store.getPendingWork("worker", 1).messages.map(({ id }) => id), [valid.id]);
+  assert.deepEqual(store.getPendingMessages("worker", 1).map(({ id }) => id), [valid.id]);
+  assert.deepEqual(store.getMessages("worker", 1).map(({ id }) => id), [valid.id]);
+  assert.equal(store.db.prepare("SELECT count(*) AS count FROM messages WHERE payload IN ('{', '[')").get().count, 201);
+  assert.throws(() => store.getMessage("unreadable-newest"), SyntaxError);
 });
 
 test("replyable pending work skips unroutable legacy requests before limiting the batch", (t) => {

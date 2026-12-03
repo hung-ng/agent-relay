@@ -460,17 +460,7 @@ test("task submission retries an ambiguous POST with the same durable ID", async
     const attempts = [];
     const submit = t.mock.method(globalThis, "fetch", async (url, { method, headers, body, signal }) => {
       attempts.push({ time: Date.now() - now, body });
-      const response = await new Promise((resolve) => {
-        const request = {
-          method, url: new URL(url).pathname, headers,
-          async *[Symbol.asyncIterator]() { if (body !== undefined) yield Buffer.from(body); }
-        };
-        const reply = Object.assign(new EventEmitter(), {
-          writeHead(status, headers) { this.status = status; this.headers = headers; },
-          end(text) { resolve(new Response(text, { status: this.status, headers: this.headers })); }
-        });
-        app.server.emit("request", request, reply);
-      });
+      const response = await dispatchToRelay(app, url, { method, headers, body });
       if (attempts.length !== 1) return response;
       assert.equal(response.status, 201);
       app.store.db.prepare("UPDATE agents SET last_seen = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", "worker");
@@ -576,3 +566,110 @@ test("task submission does not replay a receipt that names a different job", asy
     assert.match(diagnostics.mock.calls[0].arguments[0], /expected-id.*relay returned a receipt for job unexpected-id/);
   });
 });
+
+test("task cancel retries an ambiguous response for the same durable job", async (t) => {
+  const cases = [
+    ["request lost before the relay", 500],
+    ["response lost after cancellation", 500],
+    ["gateway response with a retry delay", 2000]
+  ];
+  for (const [problem, retryAt] of cases) await t.test(problem, async (t) => {
+    const previousExitCode = process.exitCode;
+    t.after(() => { process.exitCode = previousExitCode; });
+    const now = Date.UTC(2026, 0, 1);
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+    const output = t.mock.method(console, "log", () => {});
+    const diagnostics = t.mock.method(console, "error", () => {});
+    const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+    t.after(() => app.close());
+    const { id } = app.store.createJob({ id: "cancel-job", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+    const attempts = [];
+    const socketClosed = new TypeError("fetch failed", { cause: Object.assign(new Error("socket closed"), { code: "UND_ERR_SOCKET" }) });
+    let firstCancellation;
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      attempts.push([Date.now() - now, url, options.method, options.headers["x-agent-id"], options.body]);
+      if (attempts.length === 1 && problem === "request lost before the relay") throw socketClosed;
+      const response = await dispatchToRelay(app, url, options);
+      if (attempts.length > 1) return response;
+      assert.equal(response.status, 200);
+      firstCancellation = app.store.getJob(id);
+      if (problem === "response lost after cancellation") throw socketClosed;
+      return Response.json({ error: "bad gateway" }, { status: 502, headers: { "Retry-After": "2" } });
+    });
+
+    const cancelling = main(["task", "cancel", "--server", "http://relay", "--token=", "--job-id", id, "--requested-by", "operator"]);
+    await flushTimers();
+    t.mock.timers.tick(retryAt - 1);
+    await flushTimers();
+    assert.equal(attempts.length, 1);
+    assert.equal(app.store.getJob(id).status, firstCancellation ? "cancelled" : "queued");
+    t.mock.timers.tick(1);
+    await cancelling;
+
+    const request = ["http://relay/v1/jobs/cancel-job/cancel", "POST", "operator", "{}"];
+    assert.deepEqual(attempts, [[0, ...request], [retryAt, ...request]]);
+    const durable = app.store.getJob(id);
+    assert.equal(durable.status, "cancelled");
+    if (firstCancellation) assert.deepEqual(durable, firstCancellation);
+    assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), durable);
+    assert.equal(diagnostics.mock.callCount(), 0);
+    assert.equal(process.exitCode, previousExitCode);
+  });
+});
+
+test("task cancel prints an already completed job unchanged", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const output = t.mock.method(console, "log", () => {});
+  const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+  t.after(() => app.close());
+  const { id } = app.store.createJob({ id: "finished", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  const claim = app.store.claimJob(id, "worker");
+  const completed = app.store.completeJobBy(id, { ok: true }, "worker", claim.claim_token);
+  const cancel = t.mock.method(globalThis, "fetch", (url, options) => dispatchToRelay(app, url, options));
+
+  await main(["task", "cancel", "--server", "http://relay", "--token=", "--job-id", id, "--requested-by", "operator"]);
+
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), completed);
+  assert.deepEqual(app.store.getJob(id), completed);
+  assert.equal(process.exitCode, previousExitCode);
+});
+
+test("task cancel validates the cancellation receipt and reports an unconfirmed job", async (t) => {
+  for (const [receipt, attempts, diagnostic] of [
+    [{ id: "different-job", status: "cancelled" }, 1, /job cancel-job: relay returned a receipt for job different-job/],
+    [{ id: "cancel-job", status: "running" }, 2, /job cancel-job: relay returned an invalid job cancellation receipt/]
+  ]) await t.test(receipt.status, async (t) => {
+    const previousExitCode = process.exitCode;
+    t.after(() => { process.exitCode = previousExitCode; });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const output = t.mock.method(console, "log", () => {});
+    const diagnostics = t.mock.method(console, "error", () => {});
+    const cancel = t.mock.method(globalThis, "fetch", async () => Response.json({ job: receipt }));
+
+    const cancelling = main(["task", "cancel", "--server", "http://relay", "--job-id", "cancel-job", "--requested-by", "operator"]);
+    await flushTimers();
+    t.mock.timers.tick(500);
+    await cancelling;
+
+    assert.equal(cancel.mock.callCount(), attempts);
+    assert.equal(output.mock.callCount(), 0);
+    assert.equal(process.exitCode, 1);
+    assert.match(diagnostics.mock.calls[0].arguments[0], diagnostic);
+  });
+});
+
+function dispatchToRelay(app, url, { method, headers, body }) {
+  return new Promise((resolve) => {
+    const request = {
+      method, url: new URL(url).pathname, headers,
+      async *[Symbol.asyncIterator]() { if (body !== undefined) yield Buffer.from(body); }
+    };
+    const reply = Object.assign(new EventEmitter(), {
+      writeHead(status, headers) { this.status = status; this.headers = headers; },
+      end(text) { resolve(new Response(text, { status: this.status, headers: this.headers })); }
+    });
+    app.server.emit("request", request, reply);
+  });
+}
