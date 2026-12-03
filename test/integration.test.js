@@ -371,6 +371,7 @@ test("an agent worker recovers newer requests past an unroutable legacy inbox", 
     VALUES (?, 'operator-🙂', 'worker', 'task', '{"body":"legacy task"}', '2000-01-01T00:00:00.000Z')
   `);
   for (let index = 0; index < 200; index += 1) insert.run(`legacy-${index}`);
+  app.store.db.prepare("UPDATE messages SET sender = ? WHERE id = 'legacy-0'").run("operator\0old");
   const current = app.store.createMessage({ sender: "opérateur", recipient: "worker", payload: { body: "new task" } });
   const prompts = [];
   worker.runAgentTask = async ({ prompt }) => {
@@ -388,7 +389,7 @@ test("an agent worker recovers newer requests past an unroutable legacy inbox", 
   assert.deepEqual(errors, []);
 
   await assert.rejects(worker.handleMessage({ id: "legacy-0" }), /message reply address/);
-  assert.equal(app.store.getMessage("legacy-0").status, "delivered");
+  assert.equal(app.store.getMessage("legacy-0").status, "queued");
   assert.deepEqual(prompts, ["new task"]);
 });
 

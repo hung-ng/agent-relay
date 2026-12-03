@@ -83,14 +83,14 @@ test("agent workers turn requests into replies", async () => {
   };
   worker.request = async (path, options = {}) => {
     calls.push({ path, options });
-    return path.endsWith("/deliver") ? { message } : {};
+    return path.endsWith("/deliver?replyable_only=1") ? { message } : {};
   };
   worker.runAgentTask = async ({ prompt }) => ({ command: "claude", stdout: `answer: ${prompt}`, stderr: "", code: 0 });
 
   await worker.handleMessage({ id: message.id });
 
   assert.deepEqual(calls.map((call) => call.path), [
-    "/v1/messages/message-1/deliver",
+    "/v1/messages/message-1/deliver?replyable_only=1",
     "/v1/messages",
     "/v1/messages/message-1/ack"
   ]);
@@ -125,7 +125,7 @@ test("agent workers skip a duplicate message after it is acknowledged", async ()
     payload: { body: "run once" }
   });
 
-  assert.deepEqual(calls, ["/v1/messages/message-2/deliver"]);
+  assert.deepEqual(calls, ["/v1/messages/message-2/deliver?replyable_only=1"]);
 });
 
 test("invalid delivery responses leave the message pending", async () => {
@@ -154,7 +154,7 @@ test("a failed acknowledgement resends the original reply without rerunning the 
   const replies = [];
   const message = { id: "message", sender: "operator", recipient: "worker", status: "delivered", type: "request", payload: { body: "work" } };
   worker.request = async (route, options) => {
-    if (route.endsWith("/deliver")) return { message };
+    if (route.endsWith("/deliver?replyable_only=1")) return { message };
     if (route.endsWith("/ack") && acknowledgements++ === 0) throw new Error("acknowledgement lost");
     if (route === "/v1/messages") replies.push(options.body);
     return {};

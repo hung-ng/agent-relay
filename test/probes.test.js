@@ -28,6 +28,36 @@ test("cancelling an HTTP probe aborts its fetch and skips remaining checks", asy
   assert.equal(fetchSignal.aborted, true);
 });
 
+test("an HTTP probe shares its deadline with response body cleanup", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { promise: headers, resolve: respond } = Promise.withResolvers();
+  const { promise: cleanupStarted, resolve: startCleanup } = Promise.withResolvers();
+  let fetchSignal;
+  t.mock.method(globalThis, "fetch", (url, { signal }) => {
+    fetchSignal = signal;
+    return headers;
+  });
+
+  const report = runProbe({ timeout_ms: 100, checks: [{ type: "http", url: "http://localhost" }] });
+  now = 80;
+  t.mock.timers.tick(80);
+  respond({ status: 200, headers: [], body: { cancel() {
+    startCleanup();
+    return new Promise(() => {});
+  } } });
+  await cleanupStarted;
+
+  now = 100;
+  t.mock.timers.tick(20);
+  const result = await Promise.race([report, nextTurn("still running")]);
+  assert.notEqual(result, "still running");
+  assert.equal(result.checks[0].status, 200);
+  assert.equal(result.ok, true);
+  assert.equal(fetchSignal.aborted, true);
+});
+
 test("runs a DNS probe and returns structured results", async () => {
   const result = await runProbe({
     source_host: "test",
@@ -115,16 +145,14 @@ test("reports malformed checks without aborting the probe", async () => {
 
 test("DNS and HTTP checks reject inputs that do not reach a network host", async (t) => {
   const requests = t.mock.method(globalThis, "fetch", async () => new Response("ok"));
+  const dnsNames = [undefined, "192.0.2.99", "2001:db8::99", "127.1", "2130706433", "0x7f000001"];
   const report = await runProbe({ checks: [
-    { type: "dns" }, { type: "http", url: "data:text/plain,ok" },
-    { type: "dns", name: "192.0.2.99" }, { type: "dns", name: "2001:db8::99" }
+    ...dnsNames.map((name) => ({ type: "dns", name })), { type: "http", url: "data:text/plain,ok" }
   ] });
   assert.equal(report.ok, false);
-  assert.deepEqual(report.checks.map(({ ok }) => ok), [false, false, false, false]);
-  assert.match(report.checks[0].error, /dns probe name/);
-  assert.match(report.checks[1].error, /HTTP or HTTPS/);
-  assert.match(report.checks[2].error, /dns probe name/);
-  assert.match(report.checks[3].error, /dns probe name/);
+  assert.deepEqual(report.checks.map(({ ok }) => ok), Array(dnsNames.length + 1).fill(false));
+  for (const check of report.checks.slice(0, dnsNames.length)) assert.match(check.error, /dns probe name/);
+  assert.match(report.checks.at(-1).error, /HTTP or HTTPS/);
   assert.equal(requests.mock.callCount(), 0);
 });
 

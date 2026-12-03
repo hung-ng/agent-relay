@@ -138,7 +138,7 @@ export function createServer({
         const id = decodeURIComponent(messageAction[1]);
         const message = messageAction[2] === "ack"
           ? store.acknowledgeMessageBy(id, actor)
-          : store.markMessageDeliveredBy(id, actor);
+          : store.markMessageDeliveredBy(id, actor, { replyableOnly: url.searchParams.get("replyable_only") === "1" });
         return message
           ? sendJson(response, 200, { message })
           : sendJson(response, 403, { error: "agent is not the message recipient" });

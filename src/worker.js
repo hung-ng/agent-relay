@@ -292,7 +292,8 @@ export class Worker {
     this.activeMessages.add(id);
     try {
       const route = `/v1/messages/${encodeURIComponent(id)}`;
-      const delivery = await this.request(`${route}/deliver`, { method: "POST" });
+      const replyableOnly = this.repliesToMessages ? "?replyable_only=1" : "";
+      const delivery = await this.request(`${route}/deliver${replyableOnly}`, { method: "POST" });
       const message = delivery?.message;
       if (!message || message.id !== id || message.recipient !== this.agentId) {
         throw new Error("delivery did not return the requested message");

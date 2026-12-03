@@ -18,6 +18,7 @@ import {
 
 const ADDRESSABLE_MESSAGE_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_REPLY_ID_LENGTH})`;
 const ADDRESSABLE_JOB_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_ID_LENGTH})`;
+const MESSAGE_REPLY_ROUTE_IS_VALID = "(NOT relay_message_type_expects_reply(type) OR relay_addressable_agent_id(sender, CAST(sender AS BLOB)))";
 const now = () => new Date().toISOString();
 
 export class Store {
@@ -289,9 +290,7 @@ export class Store {
     validateAgentId(agentId);
     const boundedLimit = normalizeLimit(limit);
     const columns = idsOnly ? "id" : "*";
-    const replyableFilter = replyableOnly
-      ? `AND (NOT relay_message_type_expects_reply(type) OR relay_addressable_agent_id(sender, CAST(sender AS BLOB)))`
-      : "";
+    const replyableFilter = replyableOnly ? `AND ${MESSAGE_REPLY_ROUTE_IS_VALID}` : "";
     const messages = this.db.prepare(`
       SELECT ${columns} FROM messages
       WHERE recipient = ? AND status IN ('queued', 'delivered') AND ${ADDRESSABLE_MESSAGE_ID}
@@ -313,9 +312,9 @@ export class Store {
     return this.#transitionMessage(id, null, "delivered");
   }
 
-  markMessageDeliveredBy(id, agentId) {
+  markMessageDeliveredBy(id, agentId, { replyableOnly = false } = {}) {
     validateAgentId(agentId);
-    return this.#transitionMessage(id, agentId, "delivered");
+    return this.#transitionMessage(id, agentId, "delivered", replyableOnly);
   }
 
   acknowledgeMessage(id) {
@@ -327,9 +326,13 @@ export class Store {
     return this.#transitionMessage(id, agentId, "acknowledged");
   }
 
-  #transitionMessage(id, agentId, status) {
+  #transitionMessage(id, agentId, status, replyableOnly = false) {
     const message = this.getMessage(id);
     if (!message || (agentId && message.recipient !== agentId)) return null;
+    if (replyableOnly && message.status !== "acknowledged") {
+      const addressable = this.db.prepare(`SELECT 1 FROM messages WHERE id = ? AND ${MESSAGE_REPLY_ROUTE_IS_VALID}`).get(id);
+      if (!addressable) throw Object.assign(new Error("message reply address cannot be used"), { status: 422 });
+    }
     if (status === "delivered" && ["queued", "delivered"].includes(message.status)) {
       this.db.prepare(
         "UPDATE messages SET status = 'delivered', delivered_at = ? WHERE id = ? AND status IN ('queued', 'delivered')"

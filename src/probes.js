@@ -90,7 +90,7 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
   }
   switch (check.type) {
     case "dns": {
-      if (typeof check.name !== "string" || !check.name.trim() || net.isIP(check.name)) {
+      if (typeof check.name !== "string" || !check.name.trim() || isIpLiteral(check.name)) {
         throw new Error("dns probe name must be a hostname");
       }
       const addresses = await timeoutPromise(dns.lookup(check.name, { all: true }), timeoutMs, null, signal);
@@ -104,6 +104,7 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
       const url = new URL(check.url);
       if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("http probe URL must use HTTP or HTTPS");
       const controller = new AbortController();
+      const deadline = performance.now() + timeoutMs;
       const response = await timeoutPromise(
         fetch(url, { redirect: "manual", signal: controller.signal }),
         timeoutMs,
@@ -114,7 +115,9 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
         return detailBytes > 0 ? httpDetail(check, response, detailBytes) : null;
       } finally {
         try {
-          await timeoutPromise(Promise.resolve(response.body?.cancel?.()), timeoutMs, () => controller.abort(), signal);
+          const cleanup = Promise.resolve(response.body?.cancel?.());
+          const remaining = Math.max(0, Math.ceil(deadline - performance.now()));
+          await timeoutPromise(cleanup, remaining, () => controller.abort(), signal);
         } catch {
           signal?.throwIfAborted();
           // The response may already be closed, or its cancellation may have timed out.
@@ -127,6 +130,16 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
     }
     default:
       throw new Error(`unsupported probe type: ${check.type}`);
+  }
+}
+
+function isIpLiteral(name) {
+  if (net.isIP(name)) return true;
+  try {
+    // URL parsing canonicalizes shorthand and integer forms of IPv4.
+    return net.isIPv4(new URL(`http://${name}`).hostname);
+  } catch {
+    return false;
   }
 }
 
