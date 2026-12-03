@@ -18,13 +18,12 @@ export async function checkRelay({
   const controller = new AbortController();
   let health, readiness, agents;
   try {
-    [health, readiness, agents] = await Promise.all(["/healthz", "/readyz", "/v1/agents"].map((route) =>
-      requestJson(`${url}${route}`, { headers, fetchImpl, timeoutMs, signal: controller.signal })
-    ));
+    [health, readiness, agents] = await Promise.all(["/healthz", "/readyz", "/v1/agents"].map(async (route) => {
+      const body = await requestJson(`${url}${route}`, { headers, fetchImpl, timeoutMs, signal: controller.signal });
+      assertRelayCheck(route, body);
+      return body;
+    }));
   } finally { controller.abort(); }
-  assertRelayCheck("/healthz", health);
-  assertRelayCheck("/readyz", readiness);
-  assertRelayCheck("/v1/agents", agents);
   const agent = agents.agents.find((candidate) => candidate?.id === expectedAgentId);
   if (!agent) throw new Error(`expected agent is missing: ${expectedAgentId}`);
   if (agent.status !== "online") throw new Error(`expected agent is ${agent.status}: ${expectedAgentId}`);

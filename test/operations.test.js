@@ -490,18 +490,26 @@ test("monitor updates health state when its log cannot be written", async (t) =>
   assert.equal(state.error, "relay health check did not report success");
 });
 
-test("monitor aborts remaining requests after a failed check", async () => {
-  let aborted = 0;
-  await assert.rejects(checkRelay({
-    fetchImpl: async (url, { signal }) => {
-      if (new URL(url).pathname === "/healthz") return { ok: false, status: 503, json: async () => ({ error: "unavailable" }) };
-      return new Promise((resolve, reject) => signal.addEventListener("abort", () => {
-        aborted += 1;
-        reject(signal.reason);
-      }, { once: true }));
-    }
-  }), /unavailable/);
-  assert.equal(aborted, 2);
+test("monitor aborts remaining requests after a failed check", async (t) => {
+  for (const [status, body, expected] of [
+    [503, { error: "unavailable" }, /unavailable/],
+    [200, { ok: false, service: "agent-relay" }, /relay health check did not report success/]
+  ]) {
+    await t.test(`health endpoint returns ${status}`, async () => {
+      let aborted = 0;
+      await assert.rejects(checkRelay({
+        timeoutMs: 100,
+        fetchImpl: async (url, { signal }) => {
+          if (new URL(url).pathname === "/healthz") return Response.json(body, { status });
+          return new Promise((resolve, reject) => signal.addEventListener("abort", () => {
+            aborted += 1;
+            reject(signal.reason);
+          }, { once: true }));
+        }
+      }), expected);
+      assert.equal(aborted, 2);
+    });
+  }
 });
 
 test("failed jobs retry up to max attempts, then become failed", () => {
@@ -615,4 +623,40 @@ test("initial stale maintenance failures close the store before starting the tim
   assert.throws(() => createServer({ dbPath: ":memory:", token: "", previousToken: "" }), (error) => error === busy);
   assert.equal(close.mock.callCount(), 1);
   assert.equal(interval.mock.callCount(), 0);
+});
+
+test("agent availability reads stay available during a database write lock", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-agent-read-lock-"));
+  const dbPath = path.join(root, "agent-relay.db");
+  const timestamp = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now: timestamp });
+  const store = new Store(dbPath);
+  const writer = new DatabaseSync(dbPath);
+  t.after(async () => {
+    writer.close();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  store.db.exec("PRAGMA busy_timeout = 0");
+  for (const id of ["boundary", "fresh", "offline", "stale"]) {
+    store.registerAgent({ id, hostId: "host", capabilities: [id === "fresh" ? "network.probe" : "agent.task"] });
+  }
+  const setLastSeen = store.db.prepare("UPDATE agents SET last_seen = ? WHERE id = ?");
+  setLastSeen.run(new Date(timestamp - 45_000).toISOString(), "boundary");
+  setLastSeen.run(new Date(timestamp - 45_001).toISOString(), "stale");
+  store.db.exec("UPDATE agents SET status = 'offline' WHERE id = 'offline'");
+
+  writer.exec("BEGIN IMMEDIATE");
+  assert.deepEqual(store.listAgents().map(({ id, status }) => [id, status]), [
+    ["boundary", "online"], ["fresh", "online"], ["offline", "offline"], ["stale", "offline"]
+  ]);
+  assert.equal(store.findAgentForHost("host", "agent.task").id, "boundary");
+  assert.equal(store.agentSupports("boundary", "agent.task"), true);
+  assert.equal(store.agentSupports("offline", "agent.task"), false);
+  assert.equal(store.agentSupports("stale", "agent.task"), false);
+  assert.equal(store.getAgent("stale").status, "online");
+
+  writer.exec("ROLLBACK");
+  assert.equal(store.markStale(), 1);
+  assert.equal(store.getAgent("stale").status, "offline");
 });

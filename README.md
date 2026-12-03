@@ -158,7 +158,7 @@ node src/cli.js task wait --server https://mini.example.ts.net --job-id JOB_ID -
 node src/cli.js task cancel --server https://mini.example.ts.net --job-id JOB_ID --requested-by operator@mini
 ```
 
-`--wait-ms` limits status polling, including requests already in progress. If the deadline expires, the CLI exits with code 3 and prints the last job status it received, if any. `task wait --wait-ms 0` makes a single status request.
+`--wait-ms` limits status polling, including requests already in progress. The CLI retries temporary relay and connection errors within that time. If the deadline expires, the CLI exits with code 3 and prints the last job status it received, if any. `task wait --wait-ms 0` makes a single status request.
 
 Cancellation changes the durable job state and sends an event to the target worker. Current workers abort the running task when they receive that event or observe the cancelled state during a heartbeat. On macOS and Linux, cancellation, task timeout, and worker shutdown terminate the subprocess group, escalating to `SIGKILL` after five seconds if it has not exited. Probe cancellation closes its active connection and skips remaining checks.
 

@@ -9,6 +9,12 @@ import { Worker } from "./worker.js";
 import { buildTaskPayload, listWorkflows } from "./workflows.js";
 import { normalizeRelayBaseUrl, requestJson } from "./http.js";
 
+const RETRYABLE_POLL_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const RETRYABLE_POLL_TRANSPORT_ERRORS = new Set([
+  "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT",
+  "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET"
+]);
+
 export async function main(argv = process.argv.slice(2)) {
   const [command = "help", ...rawArgs] = argv;
   const taskAction = command === "task" && rawArgs[0] && !rawArgs[0].startsWith("--") ? rawArgs.shift() : "run";
@@ -189,6 +195,10 @@ function printTaskResult({ job, timedOut }, jobId) {
 
 async function getJob(server, id, headers, signal) {
   const result = await requestJson(`${server}/v1/jobs/${encodeURIComponent(id)}`, { headers, signal });
+  const status = result?.job?.status;
+  if (status !== "queued" && status !== "running" && !isTerminal(status)) {
+    throw new Error("relay returned an invalid job status");
+  }
   return result.job;
 }
 
@@ -204,8 +214,12 @@ async function waitForJob(server, id, { headers, timeoutMs, initialJob = null })
   const timer = setTimeout(() => controller.abort(), Math.ceil(timeoutMs));
   try {
     while (true) {
-      job = await getJob(server, id, headers, controller.signal);
-      if (isTerminal(job.status)) return { job, timedOut: false };
+      try {
+        job = await getJob(server, id, headers, controller.signal);
+        if (isTerminal(job.status)) return { job, timedOut: false };
+      } catch (error) {
+        if (!isRetryablePollError(error)) throw error;
+      }
       await delay(500, undefined, { signal: controller.signal });
     }
   } catch (error) {
@@ -214,6 +228,12 @@ async function waitForJob(server, id, { headers, timeoutMs, initialJob = null })
   } finally {
     clearTimeout(timer);
   }
+}
+
+function isRetryablePollError(error) {
+  if (typeof error?.status === "number") return RETRYABLE_POLL_STATUSES.has(error.status);
+  // Fetch and the JSON reader can each wrap an underlying connection error.
+  return [error?.code, error?.cause?.code, error?.cause?.cause?.code].some((code) => RETRYABLE_POLL_TRANSPORT_ERRORS.has(code));
 }
 
 export function parseWaitMs(value) {

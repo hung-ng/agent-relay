@@ -126,6 +126,78 @@ test("the task wait deadline also stops an in-progress status request", async (t
   }
 });
 
+test("task wait continues after temporary relay and transport errors", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const output = t.mock.method(console, "log", () => {});
+  const diagnostics = t.mock.method(console, "error", () => {});
+  const running = { id: "job", status: "running" };
+  const completed = { ...running, status: "completed" };
+  const socketClosed = Object.assign(new Error("socket closed"), { code: "UND_ERR_SOCKET" });
+  const reads = [
+    () => Response.json({ job: running }),
+    () => Response.json({ error: "temporary relay failure" }, { status: 503 }),
+    () => { throw new TypeError("fetch failed", { cause: socketClosed }); },
+    () => ({ ok: true, json() { throw new TypeError("terminated", { cause: socketClosed }); } }),
+    () => Response.json({ job: completed })
+  ];
+  const fetch = t.mock.method(globalThis, "fetch", async () => reads.shift()());
+
+  await main(["task", "wait", "--server", "http://relay", "--job-id", "job", "--wait-ms", "4000"]);
+
+  assert.equal(fetch.mock.callCount(), 5);
+  assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), completed);
+  assert.equal(diagnostics.mock.callCount(), 0);
+  assert.equal(process.exitCode, previousExitCode);
+});
+
+test("task wait prints the last status when transient failures outlast the deadline", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const output = t.mock.method(console, "log", () => {});
+  const diagnostics = t.mock.method(console, "error", () => {});
+  const running = { id: "job", status: "running" };
+  let attempts = 0;
+  const fetch = t.mock.method(globalThis, "fetch", async () => attempts++ === 0
+    ? Response.json({ job: running })
+    : Response.json({ error: "temporary relay failure" }, { status: 503 })
+  );
+
+  await main(["task", "wait", "--server", "http://relay", "--job-id", "job", "--wait-ms", "750"]);
+
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), running);
+  assert.equal(diagnostics.mock.callCount(), 0);
+  assert.equal(process.exitCode, 3);
+});
+
+test("permanent job status errors and single-shot requests do not retry", async (t) => {
+  const wait = ["wait", "--wait-ms", "1000"];
+  const unavailable = () => Response.json({ error: "temporary relay failure" }, { status: 503 });
+  const cases = [
+    ["missing job", wait, () => Response.json({ error: "job not found" }, { status: 404 }), /job not found/],
+    ["unauthorized", wait, () => Response.json({ error: "unauthorized" }, { status: 401 }), /unauthorized/],
+    ["invalid JSON", wait, () => new Response("not JSON"), /response is not valid JSON/],
+    ["invalid job", wait, () => Response.json({ job: { id: "job" } }), /invalid job status/],
+    ["unexpected error", wait, () => { throw new TypeError("unexpected error"); }, /unexpected error/],
+    ["status", ["status"], unavailable, /temporary relay failure/],
+    ["zero wait", ["wait", "--wait-ms", "0"], unavailable, /temporary relay failure/]
+  ];
+  for (const [name, args, read, error] of cases) await t.test(name, async (t) => {
+    const previousExitCode = process.exitCode;
+    t.after(() => { process.exitCode = previousExitCode; });
+    t.mock.method(console, "log", () => {});
+    const diagnostics = t.mock.method(console, "error", () => {});
+    const fetch = t.mock.method(globalThis, "fetch", async () => read());
+
+    await main(["task", ...args, "--server", "http://relay", "--job-id", "job"]);
+
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(process.exitCode, 1);
+    assert.match(diagnostics.mock.calls[0].arguments[0], error);
+  });
+});
+
 test("argument parsing does not consume the next flag", () => {
   assert.deepEqual(parseArgs(["--verbose", "--port", "8787", "--host=localhost"]), {
     verbose: true,

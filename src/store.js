@@ -20,6 +20,11 @@ const ADDRESSABLE_MESSAGE_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX
 const ADDRESSABLE_JOB_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_ID_LENGTH})`;
 const MESSAGE_REPLY_ROUTE_IS_VALID = "(NOT relay_message_type_expects_reply(type) OR relay_addressable_agent_id(sender, CAST(sender AS BLOB)))";
 const now = () => new Date().toISOString();
+const staleAgentCutoff = (maxAgeMs = 45_000) => new Date(Date.now() - maxAgeMs).toISOString();
+
+function effectiveAgentStatus(agent, cutoff) {
+  return agent.status === "online" && agent.last_seen < cutoff ? "offline" : agent.status;
+}
 
 export class Store {
   constructor(filename = "./data/agent-relay.db") {
@@ -179,16 +184,18 @@ export class Store {
   }
 
   listAgents() {
-    this.markStale();
-    return this.db.prepare("SELECT * FROM agents ORDER BY id").all().map((row) => this.#agent(row));
+    const cutoff = staleAgentCutoff();
+    return this.db.prepare("SELECT * FROM agents ORDER BY id").all()
+      .map((row) => this.#agent(row, effectiveAgentStatus(row, cutoff)));
   }
 
   findAgentForHost(hostId, capability, { kind = null } = {}) {
     validateIdentifier(hostId, "host_id");
-    this.markStale();
-    const rows = this.db.prepare(
-      "SELECT * FROM agents WHERE host_id = ? AND status = 'online' AND (? IS NULL OR kind = ?) ORDER BY last_seen DESC"
-    ).all(hostId, kind, kind);
+    const rows = this.db.prepare(`
+      SELECT * FROM agents
+      WHERE host_id = ? AND status = 'online' AND last_seen >= ? AND (? IS NULL OR kind = ?)
+      ORDER BY last_seen DESC
+    `).all(hostId, staleAgentCutoff(), kind, kind);
     const match = rows.find((row) => {
       const capabilities = JSON.parse(row.capabilities);
       return supportsCapability(capabilities, capability);
@@ -197,17 +204,15 @@ export class Store {
   }
 
   agentSupports(agentId, capability) {
-    validateAgentId(agentId);
-    this.markStale();
     const agent = this.getAgent(agentId);
-    return Boolean(agent && agent.status === "online" && supportsCapability(agent.capabilities, capability));
+    return Boolean(agent && effectiveAgentStatus(agent, staleAgentCutoff()) === "online"
+      && supportsCapability(agent.capabilities, capability));
   }
 
-  markStale(maxAgeMs = 45_000) {
-    const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
+  markStale(maxAgeMs) {
     return this.db.prepare(
       "UPDATE agents SET status = 'offline' WHERE status = 'online' AND last_seen < ?"
-    ).run(cutoff).changes;
+    ).run(staleAgentCutoff(maxAgeMs)).changes;
   }
 
   requeueStaleJobs() {
@@ -448,14 +453,14 @@ export class Store {
     return this.getJob(id);
   }
 
-  #agent(row) {
+  #agent(row, status = row.status) {
     return {
       id: row.id,
       host_id: row.host_id,
       kind: row.kind,
       capabilities: JSON.parse(row.capabilities),
       metadata: JSON.parse(row.metadata),
-      status: row.status,
+      status,
       last_seen: row.last_seen,
       created_at: row.created_at
     };
