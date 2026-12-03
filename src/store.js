@@ -10,6 +10,7 @@ import {
   validateRecordId
 } from "./identifiers.js";
 import {
+  messageTypeExpectsReply,
   normalizeCapabilities,
   normalizeMetadata,
   supportsCapability
@@ -115,6 +116,8 @@ export class Store {
     this.db.function("relay_addressable_agent_id", options, (id, bytes) => {
       return addressable(id, bytes, validateAgentId);
     });
+    // The callback reads legacy text the same way message delivery does, including truncation at NUL.
+    this.db.function("relay_message_type_expects_reply", options, (type) => Number(messageTypeExpectsReply(type)));
   }
 
   close() {
@@ -287,7 +290,7 @@ export class Store {
     const boundedLimit = normalizeLimit(limit);
     const columns = idsOnly ? "id" : "*";
     const replyableFilter = replyableOnly
-      ? `AND (type NOT IN ('message', 'request', 'task') OR relay_addressable_agent_id(sender, CAST(sender AS BLOB)))`
+      ? `AND (NOT relay_message_type_expects_reply(type) OR relay_addressable_agent_id(sender, CAST(sender AS BLOB)))`
       : "";
     const messages = this.db.prepare(`
       SELECT ${columns} FROM messages

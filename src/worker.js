@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { runProbe } from "./probes.js";
 import { normalizeRelayBaseUrl, requestJson } from "./http.js";
-import { normalizeCapabilities } from "./routing.js";
+import { messageTypeExpectsReply, normalizeCapabilities } from "./routing.js";
 import { replyIdForMessage, validateAgentId } from "./identifiers.js";
 
 const MAX_PROCESS_OUTPUT = 128_000;
@@ -307,7 +307,7 @@ export class Worker {
       }
       const body = message.payload?.body ?? JSON.stringify(message.payload);
       this.logger.log(`[${this.agentId}] message from ${message.sender}: ${body}`);
-      if (this.repliesToMessages && ["message", "request", "task"].includes(message.type)) {
+      if (this.repliesToMessages && messageTypeExpectsReply(message.type)) {
         validateAgentId(message.sender, "message reply address");
         let reply = this.messageReplies.get(id);
         if (!reply) {

@@ -365,7 +365,7 @@ test("replyable pending work skips unroutable legacy requests before limiting th
     INSERT INTO messages (id, sender, recipient, type, payload, status, created_at)
     VALUES (?, CAST(? AS TEXT), 'worker', ?, '{"body":"legacy"}', ?, ?)
   `);
-  const requestTypes = ["message", "request", "task"];
+  const requestTypes = ["message", "request", "task", "request\0old", "task\0old"];
   const invalidSenders = ["operator-😀", Buffer.from("operator\0old"), Buffer.from([0x80]), "operator "];
   const legacyIds = [];
   for (let i = 0; i < 200; i++) {
@@ -416,8 +416,8 @@ test("pending recovery accepts Unicode IDs in UTF-16 databases", async (t) => {
     assert.deepEqual(pending.messages, [{ id: validId }]);
 
     store.createMessage({ id: "legacy-sender", sender: "operator", recipient: "worker" });
-    store.db.prepare("UPDATE messages SET sender = ?, created_at = ? WHERE id = 'legacy-sender'")
-      .run("opérateur\0old", "2000-01-01T00:00:00.000Z");
+    store.db.prepare("UPDATE messages SET sender = ?, type = ?, created_at = ? WHERE id = 'legacy-sender'")
+      .run("opérateur\0old", "task\0old", "2000-01-01T00:00:00.000Z");
     assert.deepEqual(store.getPendingWork("worker", 1, { idsOnly: true, replyableOnly: true }).messages, [{ id: validId }]);
 
     store.registerAgent({ id: "worker", hostId: "host" });

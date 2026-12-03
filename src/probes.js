@@ -90,7 +90,9 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
   }
   switch (check.type) {
     case "dns": {
-      if (typeof check.name !== "string" || !check.name.trim()) throw new Error("dns probe name must be a non-empty string");
+      if (typeof check.name !== "string" || !check.name.trim() || net.isIP(check.name)) {
+        throw new Error("dns probe name must be a hostname");
+      }
       const addresses = await timeoutPromise(dns.lookup(check.name, { all: true }), timeoutMs, null, signal);
       return detailBytes > 0 ? { type: "dns", name: check.name, addresses } : null;
     }

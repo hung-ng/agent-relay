@@ -1,5 +1,9 @@
 import { validateIdentifier } from "./identifiers.js";
 
+export function messageTypeExpectsReply(type) {
+  return ["message", "request", "task"].includes(type);
+}
+
 export function normalizeJobPayload({ kind, payload, sourceHost = null, targetHost = null }) {
   const normalizedPayload = isRecord(payload) ? { ...payload } : {};
   if (kind !== "network.probe") return normalizedPayload;

@@ -18,6 +18,33 @@ test("the CLI runs through an npm bin symlink", async (t) => {
   assert.match(stdout, /^agent-relay\n\nCommands:/);
 });
 
+test("the server CLI exits after invalid bind options or a synchronous listener failure", async (t) => {
+  const cli = new URL("../src/cli.js", import.meta.url);
+  const start = promisify(execFile);
+  const failingListener = `
+    import net from "node:net";
+    net.Server.prototype.listen = () => { throw new Error("listener setup failed"); };
+    const { main } = await import(${JSON.stringify(cli.href)});
+    await main(["server", "--port", "0", "--host", "127.0.0.1", "--db", ":memory:"]);
+  `;
+  for (const [name, args, diagnostic] of [
+    ["invalid port", [fileURLToPath(cli), "server", "--host", "127.0.0.1", "--port", "65536", "--db", ":memory:"], /port/i],
+    ["missing port", [fileURLToPath(cli), "server", "--host", "127.0.0.1", "--db", ":memory:", "--port"], /port/i],
+    ["missing host", [fileURLToPath(cli), "server", "--port", "0", "--db", ":memory:", "--host"], /host/i],
+    ["listener throws", ["--input-type=module", "-e", failingListener], /listener setup failed/]
+  ]) await t.test(name, async () => {
+    await assert.rejects(start(process.execPath, args, {
+      timeout: 2000,
+      env: { ...process.env, AGENT_RELAY_TOKEN: "", AGENT_RELAY_PREVIOUS_TOKEN: "" }
+    }), (error) => {
+      assert.equal(error.killed, false);
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, diagnostic);
+      return true;
+    });
+  });
+});
+
 test("task wait parsing preserves an explicit zero", () => {
   assert.equal(parseWaitMs(0), 0);
   assert.equal(parseWaitMs("0"), 0);

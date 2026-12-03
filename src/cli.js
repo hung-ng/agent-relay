@@ -39,23 +39,29 @@ function isMainModule() {
 }
 
 async function runServer(options) {
-  const port = Number(options.port ?? process.env.PORT ?? 8787);
+  const portValue = options.port ?? process.env.PORT ?? 8787;
+  const port = Number(portValue);
   const host = options.host ?? process.env.HOST ?? "127.0.0.1";
+  if (typeof host !== "string" || !host.trim()) throw new Error("--host must name a bind address");
+  if (typeof portValue === "boolean" || !String(portValue).trim() || !Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("--port must be an integer from 0 to 65535");
+  }
   const app = createServer({ dbPath: options.db ?? process.env.AGENT_RELAY_DB ?? "./data/agent-relay.db", token: options.token ?? process.env.AGENT_RELAY_TOKEN });
-  await new Promise((resolve, reject) => {
-    const onError = (error) => {
-      app.close();
-      reject(error);
-    };
-    app.server.once("error", onError);
-    app.server.listen(port, host, () => {
-      app.server.off("error", onError);
-      const address = app.server.address();
-      const boundPort = typeof address === "object" && address ? address.port : port;
-      console.log(`agent-relay listening on http://${host}:${boundPort}`);
-      resolve();
+  try {
+    await new Promise((resolve, reject) => {
+      app.server.once("error", reject);
+      app.server.listen(port, host, () => {
+        app.server.off("error", reject);
+        const address = app.server.address();
+        const boundPort = typeof address === "object" && address ? address.port : port;
+        console.log(`agent-relay listening on http://${host}:${boundPort}`);
+        resolve();
+      });
     });
-  });
+  } catch (error) {
+    app.close();
+    throw error;
+  }
   const shutdown = () => { app.close(); process.exit(0); };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);

@@ -115,11 +115,16 @@ test("reports malformed checks without aborting the probe", async () => {
 
 test("DNS and HTTP checks reject inputs that do not reach a network host", async (t) => {
   const requests = t.mock.method(globalThis, "fetch", async () => new Response("ok"));
-  const report = await runProbe({ checks: [{ type: "dns" }, { type: "http", url: "data:text/plain,ok" }] });
+  const report = await runProbe({ checks: [
+    { type: "dns" }, { type: "http", url: "data:text/plain,ok" },
+    { type: "dns", name: "192.0.2.99" }, { type: "dns", name: "2001:db8::99" }
+  ] });
   assert.equal(report.ok, false);
-  assert.deepEqual(report.checks.map(({ ok }) => ok), [false, false]);
+  assert.deepEqual(report.checks.map(({ ok }) => ok), [false, false, false, false]);
   assert.match(report.checks[0].error, /dns probe name/);
   assert.match(report.checks[1].error, /HTTP or HTTPS/);
+  assert.match(report.checks[2].error, /dns probe name/);
+  assert.match(report.checks[3].error, /dns probe name/);
   assert.equal(requests.mock.callCount(), 0);
 });
 
