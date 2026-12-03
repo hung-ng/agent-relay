@@ -40,6 +40,7 @@ export class Worker {
     this.messageReplies = new Map();
     this.pendingWork = new Map();
     this.drainPromise = null;
+    this.registrationRetryAt = 0;
     this.reconnectDelayMs = FIRST_RECONNECT_DELAY_MS;
   }
 
@@ -56,7 +57,7 @@ export class Worker {
             this.reconcileCachedJobOutcomes().catch((error) => { if (!this.stopped) this.logger.error(error); });
           }
         }, 15000);
-        this.connectionPromise = this.connectEvents();
+        this.connectionPromise = this.connectEvents({ registered: true });
       })().finally(() => { this.startupPromise = null; });
     }
     return this.startupPromise;
@@ -71,8 +72,7 @@ export class Worker {
       } catch (error) {
         if (this.stopped) return;
         if (!isRetryableRelayError(error)) throw error;
-        const retryAfterMs = Math.min(error.retryAfterMs ?? 0, MAX_REGISTRATION_RETRY_AFTER_MS);
-        const waitMs = Math.max(backoffMs, retryAfterMs);
+        const waitMs = Math.max(backoffMs, this.registrationRetryAt - Date.now());
         this.logger.error(`agent-relay retrying registration in ${waitMs} ms after ${error.message}`);
         await timers.setTimeout(waitMs, null, { signal: this.abortController.signal }).catch((error) => {
           if (!this.stopped) throw error;
@@ -88,22 +88,38 @@ export class Worker {
     this.abortController.abort();
     this.pendingWork.clear();
     await Promise.allSettled([
-      this.startupPromise, this.connectionPromise, this.heartbeatPromise, this.reconciliationPromise,
+      this.startupPromise, this.registrationPromise, this.connectionPromise, this.heartbeatPromise, this.reconciliationPromise,
       this.outcomeReconciliationPromise, this.replayPromise, this.drainPromise
     ]);
   }
 
-  async register({ timeoutMs } = {}) {
-    await this.request("/v1/agents/register", {
-      method: "POST",
-      timeoutMs,
-      body: {
-        id: this.agentId,
-        host_id: this.hostId,
-        kind: this.kind,
-        capabilities: this.capabilities
-      }
-    });
+  register({ timeoutMs } = {}) {
+    if (!this.registrationPromise) {
+      this.registrationPromise = (async () => {
+        const remaining = this.registrationRetryAt - Date.now();
+        if (remaining > 0) {
+          await timers.setTimeout(remaining, null, { signal: this.abortController.signal });
+        }
+        try {
+          await this.request("/v1/agents/register", {
+            method: "POST",
+            timeoutMs,
+            body: {
+              id: this.agentId,
+              host_id: this.hostId,
+              kind: this.kind,
+              capabilities: this.capabilities
+            }
+          });
+        } catch (error) {
+          if (isRetryableRelayError(error) && error.retryAfterMs > 0) {
+            this.registrationRetryAt = Date.now() + Math.min(error.retryAfterMs, MAX_REGISTRATION_RETRY_AFTER_MS);
+          }
+          throw error;
+        }
+      })().finally(() => { this.registrationPromise = null; });
+    }
+    return this.registrationPromise;
   }
 
   async heartbeat() {
@@ -120,7 +136,9 @@ export class Worker {
           await this.request(`/v1/agents/${encodeURIComponent(this.agentId)}/heartbeat`, { method: "POST", timeoutMs: HEARTBEAT_TIMEOUT_MS });
         } catch (error) {
           if (error.status !== 404) throw error;
-          await this.register({ timeoutMs: HEARTBEAT_TIMEOUT_MS });
+          if (!this.registrationPromise && this.registrationRetryAt <= Date.now()) {
+            await this.register({ timeoutMs: HEARTBEAT_TIMEOUT_MS });
+          }
         }
       })().finally(() => { this.heartbeatPromise = null; });
     }
@@ -187,13 +205,14 @@ export class Worker {
     throwRecoveryErrors(errors);
   }
 
-  async connectEvents() {
+  async connectEvents({ registered = false } = {}) {
     while (!this.stopped) {
       let response;
       let connectTimer;
       let connectController;
       try {
-        await this.register();
+        if (!registered) await this.register();
+        registered = false;
         connectController = new AbortController();
         connectTimer = setTimeout(() => connectController.abort(), EVENT_CONNECT_TIMEOUT_MS);
         response = await fetch(`${this.serverUrl}/v1/events?agent_id=${encodeURIComponent(this.agentId)}&compact=1`, {
@@ -212,7 +231,8 @@ export class Worker {
       } catch (error) {
         if (!this.stopped) {
           this.logger.error(`agent-relay connection lost: ${error.message}`);
-          await timers.setTimeout(this.reconnectDelayMs, null, { signal: this.abortController.signal }).catch(() => {});
+          const waitMs = Math.max(this.reconnectDelayMs, this.registrationRetryAt - Date.now());
+          await timers.setTimeout(waitMs, null, { signal: this.abortController.signal }).catch(() => {});
           this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
         }
       } finally {

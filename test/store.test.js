@@ -335,6 +335,7 @@ test("stale recovery advances healthy jobs even when other stored job JSON is un
   store.db.exec(`
     UPDATE jobs SET payload = '{' WHERE id = 'bad-payload';
     UPDATE jobs SET result = '[' WHERE id = 'bad-result';
+    UPDATE jobs SET created_at = CAST(created_at AS BLOB) WHERE id = 'valid-late';
     UPDATE agents SET status = 'offline' WHERE id = 'worker';
   `);
 
@@ -350,6 +351,43 @@ test("stale recovery advances healthy jobs even when other stored job JSON is un
   `).all().map(({ status, payload, result }) => [status, payload, result]), [["failed", "{", null], ["queued", "{}", "["]]);
   assert.equal(store.getJob("active").status, "running");
   assert.deepEqual(store.refreshStaleJobs(), []);
+});
+
+test("unreadable job results cannot fill a worker's replay page", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const agent = { id: "worker", hostId: "host", capabilities: ["agent.task"] };
+  store.registerAgent(agent);
+  const create = (id) => store.createJob({
+    id, kind: "agent.task", requestedBy: "operator", targetAgent: "worker", requiredCapability: "agent.task"
+  });
+  for (let i = 0; i < 200; i += 1) {
+    const { id } = create(`bad-result-${i}`);
+    store.claimJob(id, agent.id);
+  }
+  store.db.exec(`
+    UPDATE jobs SET result = '[', created_at = '2001-01-01T00:00:00.000Z';
+    UPDATE jobs SET created_at = '2000-01-01T00:00:00.000Z' WHERE id = 'bad-result-0';
+    UPDATE agents SET status = 'offline';
+  `);
+  store.refreshStaleJobs();
+  store.registerAgent(agent);
+  const nested = `${"[".repeat(1100)}0${"]".repeat(1100)}`;
+  create("deep-result");
+  store.db.prepare("UPDATE jobs SET result = ?, created_at = '2001-01-02T00:00:00.000Z' WHERE id = ?")
+    .run(nested, "deep-result");
+  create("empty-result");
+  store.db.prepare("UPDATE jobs SET result = '' WHERE id = ?").run("empty-result");
+
+  const replay = store.getPendingWork(agent.id, 200, { idsOnly: true, includeJobState: true, supportedJobsOnly: true });
+  assert.equal(replay.jobs.length, 2);
+  assert.deepEqual(replay.jobs, [
+    { id: "deep-result", status: "queued", attempts: 0 },
+    { id: "empty-result", status: "queued", attempts: 0 }
+  ]);
+  assert.deepEqual(store.getPendingWork(agent.id).jobs.map(({ id }) => id), ["deep-result", "empty-result"]);
+  assert.equal(store.getPendingWork(agent.id, 1, { idsOnly: true }).jobs[0].id, "bad-result-0");
+  assert.throws(() => store.getJob("bad-result-0"), SyntaxError);
 });
 
 test("stale legacy IDs cannot notify a different running job", async (t) => {

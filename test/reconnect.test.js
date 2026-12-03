@@ -138,7 +138,7 @@ test("worker startup retries registration and replays work when the relay recove
   assert.equal(await starting, "started");
   await worker.drainPromise;
 
-  assert.equal(registrations[2], 4000);
+  assert.deepEqual(registrations, [0, 1000, 4000]);
   assert.equal(app.store.getJob(job.id).status, "completed");
   assert.equal(requests.filter(({ path }) => path === "/v1/events").length, 1);
   await advanceTime(t, 15_000);
@@ -167,6 +167,89 @@ test("worker startup reports rejected credentials without retrying", async (t) =
   await assert.rejects(worker.start(), { status: 401, message: "unauthorized" });
   await advanceTime(t, 30_000);
   assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("worker reconnect and heartbeat honor bounded retry delays from registration", async (t) => {
+  for (const [retryAfter, delayMs] of [[3, 3000], [600, 300_000]]) {
+    await t.test(`Retry-After: ${retryAfter}`, async (t) => {
+      const start = Date.UTC(2026, 9, 23);
+      t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
+      const app = createServer({ dbPath: ":memory:", token: "" });
+      const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", logger: { error() {} } });
+      t.after(async () => { await worker.stop(); app.close(); });
+      const requests = mockTransport(t, app);
+      const relayFetch = globalThis.fetch;
+      const registrations = [];
+      let eventConnections = 0;
+      t.mock.method(globalThis, "fetch", async (url, options) => {
+        const { pathname } = new URL(url);
+        if (pathname === "/v1/agents/register") {
+          registrations.push(Date.now() - start);
+          if (registrations.length === 2) {
+            return Response.json({}, { status: 429, headers: { "Retry-After": String(retryAfter) } });
+          }
+        }
+        if (pathname === "/v1/events" && ++eventConnections === 1) {
+          app.store.db.exec("DELETE FROM agents");
+          return new Response("");
+        }
+        return relayFetch(url, options);
+      });
+
+      await worker.start();
+      await nextTurn();
+      await advanceTime(t, 1000);
+      assert.deepEqual(registrations, [0, 1000]);
+      await advanceTime(t, delayMs - 1);
+      assert.deepEqual(registrations, [0, 1000]);
+      assert.equal(eventConnections, 1);
+      assert.equal(app.store.getAgent("worker"), null);
+      assert.equal(requests.filter(({ path }) => path.endsWith("/heartbeat")).length, Math.floor((999 + delayMs) / 15_000));
+      await advanceTime(t, 1);
+      assert.deepEqual(registrations, [0, 1000, 1000 + delayMs]);
+      assert.equal(eventConnections, 2);
+      assert.equal(app.store.getAgent("worker").status, "online");
+    });
+  }
+});
+
+test("heartbeat registration delays carry over when the event stream disconnects", async (t) => {
+  const start = Date.UTC(2026, 9, 23);
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", logger: { error() {} } });
+  t.after(async () => { await worker.stop(); app.close(); });
+  const requests = mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  const registrations = [];
+  let firstStream;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const { pathname } = new URL(url);
+    if (pathname === "/v1/agents/register") {
+      registrations.push(Date.now() - start);
+      if (registrations.length === 2) {
+        return Response.json({}, { status: 503, headers: { "Retry-After": "3" } });
+      }
+    }
+    if (pathname === "/v1/events" && !firstStream) {
+      return new Response(new ReadableStream({ start(controller) { firstStream = controller; } }));
+    }
+    return relayFetch(url, options);
+  });
+
+  await worker.start();
+  app.store.db.exec("DELETE FROM agents");
+  await assert.rejects(worker.sendHeartbeat(), { status: 503 });
+  firstStream.close();
+  await nextTurn();
+
+  await advanceTime(t, 2999);
+  assert.deepEqual(registrations, [0, 0]);
+  assert.equal(requests.filter(({ path }) => path === "/v1/events").length, 0);
+  await advanceTime(t, 1);
+  assert.deepEqual(registrations, [0, 0, 3000]);
+  assert.equal(requests.filter(({ path }) => path === "/v1/events").length, 1);
+  assert.equal(app.store.getAgent("worker").status, "online");
 });
 
 test("scheduled heartbeats keep a running claim alive during slow reconciliation", async (t) => {

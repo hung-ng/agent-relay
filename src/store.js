@@ -23,6 +23,10 @@ const MESSAGE_REPLY_ROUTE_IS_VALID = "(NOT relay_message_type_expects_reply(type
 const now = () => new Date().toISOString();
 const staleAgentCutoff = (maxAgeMs = 45_000) => new Date(Date.now() - maxAgeMs).toISOString();
 
+function readableJsonSql(column) {
+  return `(typeof(${column}) = 'text' AND (json_valid(${column}) OR relay_readable_json(${column})))`;
+}
+
 function effectiveAgentStatus(agent, cutoff) {
   return agent.status === "online" && agent.last_seen < cutoff ? "offline" : agent.status;
 }
@@ -127,6 +131,14 @@ export class Store {
     });
     // The callback reads legacy text the same way message delivery does, including truncation at NUL.
     this.db.function("relay_message_type_expects_reply", options, (type) => Number(messageTypeExpectsReply(type)));
+    this.db.function("relay_readable_json", options, (value) => {
+      try {
+        JSON.parse(value);
+        return 1;
+      } catch {
+        return 0;
+      }
+    });
     // Each row in a pending batch uses the same agent capability list.
     let cachedCapabilityJson;
     let cachedCapabilities;
@@ -257,10 +269,10 @@ export class Store {
           completed_at = CASE WHEN attempts >= max_attempts THEN ? ELSE NULL END,
           started_at = NULL, claimed_by = NULL, claim_token = NULL
       WHERE status = 'running' AND target_agent IN (SELECT id FROM agents WHERE status = 'offline')
-      RETURNING *, ${ADDRESSABLE_JOB_ID} AS addressable
+      RETURNING *, CAST(created_at AS TEXT) AS recovery_order, ${ADDRESSABLE_JOB_ID} AS addressable
     `).all(now()).filter((row) => row.addressable);
     const jobs = [];
-    rows.sort((left, right) => left.created_at.localeCompare(right.created_at));
+    rows.sort((left, right) => left.recovery_order.localeCompare(right.recovery_order));
     for (const row of rows) {
       try {
         jobs.push(this.#job(row));
@@ -347,11 +359,15 @@ export class Store {
     const jobParameters = { agentId, limit: boundedLimit };
     if (agent) Object.assign(jobParameters, { capabilities: agent.capabilities, agentKind: agent.kind });
     const jobColumns = idsOnly && includeJobState ? "id, status, attempts" : columns;
+    const jobPayloadFilter = !idsOnly && !agent ? `AND ${readableJsonSql("payload")}` : "";
+    const jobResultFilter = !idsOnly || agent ? `AND (result IS NULL OR result = '' OR ${readableJsonSql("result")})` : "";
     const jobs = this.db.prepare(`
       SELECT ${jobColumns} FROM jobs
       WHERE target_agent = :agentId AND status IN ('queued', 'running')
         AND ${ADDRESSABLE_JOB_ID}
         ${jobSupportFilter}
+        ${jobPayloadFilter}
+        ${jobResultFilter}
       ORDER BY created_at ASC
       LIMIT :limit
     `).all(jobParameters).map((row) => idsOnly ? { ...row } : this.#job(row));
