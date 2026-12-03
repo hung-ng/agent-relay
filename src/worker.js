@@ -40,6 +40,8 @@ export class Worker {
     this.jobOutcomes = new Map();
     this.messageReplies = new Map();
     this.messageRetryAt = new Map();
+    this.jobClaimRetryAt = new Map();
+    this.jobStatusRetryAt = new Map();
     this.jobOutcomeRetryAt = new WeakMap();
     this.pendingWork = new Map();
     this.pendingCursors = { messages: null, jobs: null };
@@ -197,7 +199,7 @@ export class Worker {
   async checkActiveJobs() {
     const errors = [];
     for (const [id, active] of [...this.jobControllers]) {
-      if (active.attempts === Infinity) continue;
+      if (active.attempts === Infinity || active.controller.signal.aborted || this.#jobStatusRetryPending(id)) continue;
       try {
         const job = await this.readJobForRecovery(id);
         if (job?.status !== "running" || job.claimed_by !== this.agentId || !matchesJobAttempt(job, active)) {
@@ -230,6 +232,7 @@ export class Worker {
     const errors = [];
     for (const [id, outcome] of [...this.jobOutcomes]) {
       if (this.activeJobs.has(id) || this.jobOutcomes.get(id) !== outcome) continue;
+      if (this.#jobStatusRetryPending(id)) continue;
       try {
         const job = await this.readJobForRecovery(id);
         if (this.activeJobs.has(id) || this.jobOutcomes.get(id) !== outcome) continue;
@@ -248,11 +251,17 @@ export class Worker {
   }
 
   async readJobForRecovery(id) {
+    this.jobStatusRetryAt.delete(id);
     let response;
     try {
       response = await this.request(`/v1/jobs/${encodeURIComponent(id)}`);
     } catch (error) {
       if (isMissingJob(error)) return null;
+      const retryAt = isRetryableRelayError(error) ? retryDeadline(error) : undefined;
+      const active = this.jobControllers.get(id);
+      if (retryAt !== undefined && (this.jobOutcomes.has(id) || (active && !active.controller.signal.aborted))) {
+        this.jobStatusRetryAt.set(id, Math.max(retryAt, this.jobStatusRetryAt.get(id) ?? 0));
+      }
       throw error;
     }
     const job = response?.job;
@@ -377,8 +386,10 @@ export class Worker {
 
   async readPending() {
     const now = performance.now();
-    for (const [id, retryAt] of this.messageRetryAt) {
-      if (retryAt <= now) this.messageRetryAt.delete(id);
+    for (const deadlines of [this.messageRetryAt, this.jobClaimRetryAt, this.jobStatusRetryAt]) {
+      for (const [id, retryAt] of deadlines) {
+        if (retryAt <= now) deadlines.delete(id);
+      }
     }
     if (this.pendingReplayRetryAt > now) return;
     const { messages, jobs } = this.pendingCursors;
@@ -422,6 +433,14 @@ export class Worker {
     return (this.messageRetryAt.get(id) ?? 0) > performance.now();
   }
 
+  #jobClaimRetryPending(id) {
+    return (this.jobClaimRetryAt.get(id) ?? 0) > performance.now();
+  }
+
+  #jobStatusRetryPending(id) {
+    return (this.jobStatusRetryAt.get(id) ?? 0) > performance.now();
+  }
+
   #jobOutcomeRetryPending(outcome) {
     return (this.jobOutcomeRetryAt.get(outcome) ?? 0) > performance.now();
   }
@@ -433,6 +452,8 @@ export class Worker {
     }
     if (["job.cancelled", "job.failed", "job.completed"].includes(event)) {
       this.pendingWork.delete(`job:${data.id}`);
+      this.jobClaimRetryAt.delete(data.id);
+      this.jobStatusRetryAt.delete(data.id);
       this.jobOutcomes.delete(data.id);
       this.jobControllers.get(data.id)?.controller.abort();
     }
@@ -454,7 +475,7 @@ export class Worker {
         const outcome = this.jobOutcomes.get(id);
         if (outcome && item.attempts >= outcome.attempts) this.jobOutcomes.delete(id);
       }
-      if (this.#jobOutcomeRetryPending(this.jobOutcomes.get(id))) return;
+      if (this.#jobClaimRetryPending(id) || this.#jobOutcomeRetryPending(this.jobOutcomes.get(id))) return;
       if (this.activeJobs.has(id) && !active?.controller.signal.aborted) {
         if (active?.deliveringOutcome) active.hasPendingHint = true;
         return;
@@ -607,6 +628,7 @@ export class Worker {
   async handleJob(job, { cachedOutcome = null, hasPendingHint = false } = {}) {
     if (this.stopped || this.activeJobs.has(job.id)) return;
     if (this.#jobOutcomeRetryPending(cachedOutcome ?? this.jobOutcomes.get(job.id))) return;
+    if (!cachedOutcome && this.#jobClaimRetryPending(job.id)) return;
     this.activeJobs.add(job.id);
     const controller = new AbortController();
     const active = {
@@ -626,6 +648,7 @@ export class Worker {
         await this.deliverJobOutcome(job.id, cachedOutcome, active, signal);
         return;
       }
+      this.jobClaimRetryAt.delete(job.id);
       let claimed;
       try {
         const response = await this.request(`/v1/jobs/${encodeURIComponent(job.id)}/claim`, {
@@ -644,8 +667,11 @@ export class Worker {
           this.jobOutcomes.delete(job.id);
           return;
         }
+        const retryable = isRetryableRelayError(error);
+        const retryAt = retryable && !signal.aborted ? retryDeadline(error) : undefined;
+        if (retryAt !== undefined) this.jobClaimRetryAt.set(job.id, retryAt);
         const claimMayHaveReachedRelay = claimed !== undefined
-          || error.status === undefined || [404, 409, 502, 504].includes(error.status);
+          || error.status === undefined || [404, 409].includes(error.status) || retryable;
         // Attempt zero may have been observed before the claim reached the relay.
         replayClaim = claimMayHaveReachedRelay && active.lastQueuedAttempt > 0;
         throw error;

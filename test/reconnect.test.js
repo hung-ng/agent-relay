@@ -746,6 +746,70 @@ test("failed job status reads still replay cached replies and pending work", asy
   assert.equal(worker.jobOutcomes.get("cached-job"), outcome);
 });
 
+test("job status recovery honors Retry-After without delaying other jobs", async (t) => {
+  for (const mode of ["cached result", "missed cancellation", "live cancellation"]) await t.test(mode, async (t) => {
+    enableRegistrationTimers(t, Date.UTC(2026, 9, 23));
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+    t.after(async () => { await worker.stop(); app.close(); });
+    mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    const attempts = [];
+    const cached = mode === "cached result";
+    const status = cached ? 503 : 429;
+    t.mock.method(globalThis, "fetch", (url, options) => {
+      if (new URL(url).pathname === "/v1/jobs/review") {
+        attempts.push(performance.now());
+        if (attempts.length === 1) return new Response(null, { status, headers: { "Retry-After": "10" } });
+      }
+      return relayFetch(url, options);
+    });
+    await worker.register();
+
+    const trackClaim = (id) => {
+      app.store.createJob({ id, kind: "network.probe", requestedBy: "operator", targetAgent: worker.agentId });
+      const { claim_token: claimToken, attempts } = app.store.claimJob(id, worker.agentId);
+      if (cached) {
+        worker.jobOutcomes.set(id, { attempts, claimToken, action: "complete", body: { result: { id }, claim_token: claimToken } });
+        return;
+      }
+      const controller = new AbortController();
+      worker.jobControllers.set(id, { attempts, claimToken, controller });
+      return controller.signal;
+    };
+    const review = trackClaim("review");
+    const other = trackClaim("other");
+    if (!cached) app.store.cancelJob("other");
+    const reconcile = () => cached ? worker.reconcileCachedJobOutcomes() : worker.reconcileActiveJobs();
+    await assert.rejects(reconcile(), { status });
+    if (cached) assert.deepEqual(app.store.getJob("other").result, { id: "other" });
+    else assert.equal(other.aborted, true);
+
+    if (mode === "missed cancellation") app.store.cancelJob("review");
+    await reconcile();
+    assert.deepEqual(attempts, [0]);
+    t.mock.timers.tick(9_999);
+    await reconcile();
+    assert.deepEqual(attempts, [0]);
+    if (cached) assert.equal(worker.jobOutcomes.has("review"), true);
+    else assert.equal(review.aborted, false);
+
+    if (mode === "live cancellation") {
+      worker.handleEvent({ event: "job.cancelled", data: app.store.cancelJob("review") });
+      assert.equal(review.aborted, true);
+    }
+    t.mock.timers.tick(1);
+    await reconcile();
+    assert.deepEqual(attempts, mode === "live cancellation" ? [0] : [0, 10_000]);
+    if (cached) {
+      assert.deepEqual(app.store.getJob("review").result, { id: "review" });
+      assert.equal(worker.jobOutcomes.has("review"), false);
+    } else {
+      assert.equal(review.aborted, true);
+    }
+  });
+});
+
 test("a recovery pass replays missed work while new jobs replace the current job", async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "" });
   const worker = new Worker({
@@ -2220,16 +2284,19 @@ test("queued events received during a claim preserve the current attempt", async
   });
 });
 
-test("pending replay replaces a requeued claim without a live event", async (t) => {
+test("workers recover requeued claims observed during pending replay", async (t) => {
   const cases = [
     { name: "late response", requeue: true },
+    { name: "HTTP 500 from the proxy", requeue: true, proxyStatus: 500 },
     { name: "HTTP 502 from the proxy", requeue: true, proxyStatus: 502 },
+    { name: "HTTP 503 from the proxy", requeue: true, proxyStatus: 503 },
+    { name: "HTTP 503 with Retry-After", requeue: true, proxyStatus: 503, retryAfter: "10" },
     { name: "HTTP 504 from the proxy", requeue: true, proxyStatus: 504 },
     { name: "queued before the first claim reaches the relay", requeue: false }
   ];
-  for (const { name, requeue, proxyStatus } of cases) await t.test(name, async (t) => {
+  for (const { name, requeue, proxyStatus, retryAfter } of cases) await t.test(name, async (t) => {
     const start = Date.UTC(2026, 9, 23);
-    t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
+    enableRegistrationTimers(t, start);
     const app = createServer({ dbPath: ":memory:", token: "" });
     const worker = new Worker({
       serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
@@ -2246,12 +2313,13 @@ test("pending replay replaces a requeued claim without a live event", async (t) 
       if (new URL(url).pathname !== claimRoute || ++claims !== 1) return relayFetch(url, options);
       if (!requeue) await releaseClaim.promise;
       const response = await relayFetch(url, options);
-      return proxyStatus ? new Response(null, { status: proxyStatus }) : response;
+      const headers = retryAfter ? { "Retry-After": retryAfter } : undefined;
+      return proxyStatus ? new Response(null, { status: proxyStatus, headers }) : response;
     });
     const executions = [];
     worker.runAgentTask = async ({ prompt }) => {
       const { attempts, status } = app.store.getJob("claim-race");
-      executions.push({ attempts, status });
+      if (prompt === "work") executions.push({ attempts, status });
       return { stdout: prompt };
     };
 
@@ -2272,6 +2340,25 @@ test("pending replay replaces a requeued claim without a live event", async (t) 
     releaseClaim.resolve();
     await advanceTime(t, 10_000);
     await worker.drainPromise;
+
+    if (retryAfter) {
+      const other = app.store.createJob({
+        id: "other", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "other" }
+      });
+      worker.handleEvent({ event: "job.queued", data: app.store.getJob("claim-race") });
+      await worker.replayPending();
+      await worker.drainPromise;
+      assert.equal(app.store.getJob(other.id).status, "completed");
+      assert.equal(claims, 1);
+
+      await advanceTime(t, Number(retryAfter) * 1000 - 1);
+      await worker.replayPending();
+      await worker.drainPromise;
+      assert.equal(claims, 1);
+      await advanceTime(t, 1);
+      await worker.replayPending();
+      await worker.drainPromise;
+    }
 
     assert.deepEqual(executions, [{ attempts: requeue ? 2 : 1, status: "running" }]);
     assert.equal((await jsonRequest(app, "GET", route)).job.status, "completed");

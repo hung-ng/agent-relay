@@ -139,7 +139,7 @@ While a worker stays running, it retains undelivered job results and message rep
 
 Cached replies are retried outside the waiting queue, even while another task is running. If the server already acknowledged the message, the worker releases the cached reply without running the task again.
 
-With `Retry-After`, the relay can delay retries for a message or cached job result by up to five minutes. The worker keeps processing other work during the delay.
+With `Retry-After`, the relay can delay retries for a message, a job claim, a job status check, or a cached job result by up to five minutes. The worker keeps processing other work during the delay and starts cancelling a job as soon as it receives the live cancellation event.
 
 ## Run a Codex workflow
 
