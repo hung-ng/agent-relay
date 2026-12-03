@@ -170,8 +170,9 @@ export class Worker {
     for (const [id, active] of [...this.jobControllers]) {
       if (active.attempts === Infinity) continue;
       try {
-        const { job } = await this.request(`/v1/jobs/${encodeURIComponent(id)}`);
-        if (job.status !== "running" || job.claim_token !== active.claimToken || job.attempts !== active.attempts) active.controller.abort();
+        const job = await this.readJobForRecovery(id);
+        if (job.status !== "running" || job.claimed_by !== this.agentId || job.attempts !== active.attempts
+            || (job.claim_token ?? null) !== (active.claimToken ?? null)) active.controller.abort();
       } catch (error) {
         if (error.status === 404) active.controller.abort();
         else if (this.stopped) throw error;
@@ -189,24 +190,43 @@ export class Worker {
 
   async checkCachedJobOutcomes() {
     const errors = [];
-    for (const [id, outcome] of this.jobOutcomes) {
+    for (const [id, outcome] of [...this.jobOutcomes]) {
+      if (this.activeJobs.has(id) || this.jobOutcomes.get(id) !== outcome) continue;
       try {
-        const { job } = await this.request(`/v1/jobs/${encodeURIComponent(id)}`);
-        if (this.jobOutcomes.get(id) !== outcome) continue;
-        if (job.status !== "running" || job.claimed_by !== this.agentId
-          || job.claim_token !== outcome.claimToken || job.attempts !== outcome.attempts) {
+        const job = await this.readJobForRecovery(id).catch((error) => {
+          if (error.status !== 404) throw error;
+          return null;
+        });
+        if (this.activeJobs.has(id) || this.jobOutcomes.get(id) !== outcome) continue;
+        if (job?.status !== "running" || job.claimed_by !== this.agentId || job.attempts !== outcome.attempts
+            || (job.claim_token ?? null) !== (outcome.claimToken ?? null)) {
           this.jobOutcomes.delete(id);
           continue;
         }
-        this.enqueueWork("job", { id }, outcome);
+        const hasPendingHint = this.pendingWork.delete(`job:${id}`);
+        await this.handleJob({ id }, { cachedOutcome: outcome, hasPendingHint });
       } catch (error) {
-        if (error.status === 404) {
-          if (this.jobOutcomes.get(id) === outcome) this.jobOutcomes.delete(id);
-        } else if (this.stopped) throw error;
-        else errors.push(error);
+        if (this.stopped) throw error;
+        errors.push(error);
       }
     }
     throwRecoveryErrors(errors);
+  }
+
+  async readJobForRecovery(id) {
+    const response = await this.request(`/v1/jobs/${encodeURIComponent(id)}`);
+    const job = response?.job;
+    if (job?.id !== id || !["queued", "running", "completed", "failed", "cancelled"].includes(job.status)
+        || !Number.isSafeInteger(job.attempts) || job.attempts < 0) {
+      throw new Error("relay did not confirm the requested job status");
+    }
+    if (job.status === "running") {
+      if (job.attempts === 0 || typeof job.claimed_by !== "string" || !job.claimed_by) {
+        throw new Error("relay did not confirm the running job status");
+      }
+      if (job.claim_token != null) validateIdentifier(job.claim_token, "job claim token");
+    }
+    return job;
   }
 
   async connectEvents({ registered = false } = {}) {
@@ -329,7 +349,7 @@ export class Worker {
     if (event === "message.created" && data.recipient === this.agentId) this.enqueueWork("message", data);
   }
 
-  enqueueWork(type, item, cachedOutcome = null) {
+  enqueueWork(type, item) {
     const id = item?.id;
     if (this.stopped || !id) return;
     if (type === "message" && this.activeMessages.has(id)) return;
@@ -339,40 +359,44 @@ export class Worker {
         if (active?.attempts === Infinity && item.status === "queued" && Number.isSafeInteger(item.attempts)) {
           active.lastQueuedAttempt = Math.max(active.lastQueuedAttempt, item.attempts);
         }
-        if (active?.deliveringOutcome && !cachedOutcome) active.hasPendingHint = true;
+        if (active?.deliveringOutcome) active.hasPendingHint = true;
         return;
       }
     }
-    const key = `${type}:${id}`;
-    const queued = this.pendingWork.get(key);
-    const queuedOutcome = queued?.cachedOutcome ?? null;
-    const currentOutcome = this.jobOutcomes.get(id) === queuedOutcome ? queuedOutcome : null;
-    this.pendingWork.set(key, {
-      type, item: { id },
-      cachedOutcome: cachedOutcome ?? currentOutcome,
-      hasPendingHint: !cachedOutcome || queued?.hasPendingHint === true
-    });
+    this.pendingWork.set(`${type}:${id}`, { type, item: { id } });
     this.startDrain();
   }
 
   startDrain() {
     if (this.drainPromise) return;
-    this.drainPromise = this.drainQueue().finally(() => {
+    const next = this.takePendingWork();
+    if (!next) return;
+    this.drainPromise = this.drainQueue(next).finally(() => {
       this.drainPromise = null;
-      if (!this.stopped && this.pendingWork.size > 0) this.startDrain();
+      this.startDrain();
     });
   }
 
-  async drainQueue() {
-    while (!this.stopped && this.pendingWork.size > 0) {
-      const [key, { type, item, cachedOutcome, hasPendingHint }] = this.pendingWork.entries().next().value;
+  takePendingWork() {
+    if (this.stopped) return null;
+    for (const [key, work] of this.pendingWork) {
+      if (work.type === "job" && this.activeJobs.has(work.item.id)) continue;
       this.pendingWork.delete(key);
+      return work;
+    }
+    return null;
+  }
+
+  async drainQueue(next) {
+    while (next) {
+      const { type, item } = next;
       try {
-        if (type === "job") await this.handleJob(item, { cachedOutcome, hasPendingHint });
+        if (type === "job") await this.handleJob(item);
         else await this.handleMessage(item);
       } catch (error) {
         if (!this.stopped) this.logger.error(`agent-relay ${type} ${item.id}: ${error.message}`);
       }
+      next = this.takePendingWork();
     }
   }
 
@@ -463,10 +487,6 @@ export class Worker {
 
   async handleJob(job, { cachedOutcome = null, hasPendingHint = false } = {}) {
     if (this.stopped || this.activeJobs.has(job.id)) return;
-    if (cachedOutcome && this.jobOutcomes.get(job.id) !== cachedOutcome) {
-      if (!hasPendingHint) return;
-      cachedOutcome = null;
-    }
     this.activeJobs.add(job.id);
     const controller = new AbortController();
     const active = {
@@ -542,6 +562,7 @@ export class Worker {
       this.activeJobs.delete(job.id);
       this.jobControllers.delete(job.id);
       if (!signal.aborted && (replayClaim || (active.replayAfterDelivery && active.hasPendingHint))) this.enqueueWork("job", job);
+      if (cachedOutcome) this.startDrain();
     }
   }
 

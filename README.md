@@ -125,7 +125,7 @@ Workers can report a permanent failure with `retryable: false` on the failure en
 
 Execution can repeat after a disconnect or retry. Tasks with side effects must tolerate repeated execution. Reusing a creation ID prevents duplicate records, but does not guarantee a task runs only once.
 
-While a worker stays running, it retains undelivered job results and message replies so it can resend them after a network error without repeating the same execution. These cached results do not survive a worker restart. If a reply linked to the request was stored before the worker stopped, the restarted worker acknowledges the request without running it again.
+While a worker stays running, it retains undelivered job results and message replies so it can resend them after a network error without repeating the same execution. A job result can be resent while another task is running. These cached results do not survive a worker restart. If a reply linked to the request was stored before the worker stopped, the restarted worker acknowledges the request without running it again.
 
 Heartbeats also revisit cached message replies when an acknowledgement response was lost. If the server already acknowledged the message, the worker releases the cached reply without running the task again.
 

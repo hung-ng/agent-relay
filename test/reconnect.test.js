@@ -549,6 +549,53 @@ test("a recovery pass replays missed work while new jobs replace the current job
   assert.equal(app.store.getJob("missed").status, "completed");
 });
 
+test("an invalid job status response does not interrupt the running attempt", { timeout: 2000 }, async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+  });
+  const running = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  t.after(async () => { finish.resolve(); await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  const invalid = [
+    { id: "other", status: "cancelled" },
+    { status: "unknown" },
+    { attempts: 0 },
+    { claim_token: 17 }
+  ];
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname === "/v1/jobs/review" && invalid.length > 0) {
+      return Response.json({ job: { ...app.store.getJob("review"), ...invalid.shift() } });
+    }
+    return relayFetch(url, options);
+  });
+  const execute = t.mock.method(worker, "runAgentTask", async (_payload, { signal }) => {
+    running.resolve(signal);
+    await finish.promise;
+    return { stdout: "result" };
+  });
+  await worker.register();
+  const job = app.store.createJob({
+    id: "review", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "work" }
+  });
+  worker.enqueueWork("job", job);
+  const signal = await running.promise;
+  const count = invalid.length;
+  for (let i = 0; i < count; i += 1) {
+    const error = await worker.reconcileWork().then(() => null, (error) => error);
+    assert.equal(signal.aborted, false);
+    assert.match(error?.message ?? "", /job (status|claim token)/);
+  }
+
+  await worker.reconcileWork();
+  finish.resolve();
+  await worker.drainPromise;
+  assert.equal(execute.mock.callCount(), 1);
+  assert.equal(app.store.getJob(job.id).status, "completed");
+});
+
 test("stalled cached outcome reads leave successive recovery passes free to replay work", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: Date.UTC(2026, 9, 23) });
   const app = createServer({ dbPath: ":memory:", token: "" });
@@ -1016,6 +1063,85 @@ test("a worker resends a lost workflow result after its registration changes kin
   assert.equal(requests.filter(({ path }) => path === `${route}/claim`).length, 1);
 });
 
+test("a worker can resend a completed result while the next task is running", { timeout: 2000 }, async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+  });
+  const running = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  t.after(async () => { finish.resolve(); await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  let deliveries = 0;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname === "/v1/jobs/first/complete" && ++deliveries === 1) {
+      return Response.json({ error: "relay temporarily unavailable" }, { status: 503 });
+    }
+    return relayFetch(url, options);
+  });
+  const executions = [];
+  worker.runAgentTask = async ({ prompt }) => {
+    executions.push(prompt);
+    if (prompt === "second") {
+      running.resolve();
+      await finish.promise;
+    }
+    return { stdout: prompt };
+  };
+  await worker.register();
+  const [first, second] = ["first", "second"].map((id) => app.store.createJob({
+    id, kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: id }
+  }));
+
+  await assert.rejects(worker.handleJob(first), /relay temporarily unavailable/);
+  worker.enqueueWork("job", second);
+  await running.promise;
+  await worker.reconcileCachedJobOutcomes();
+
+  assert.equal(app.store.getJob(second.id).status, "running");
+  assert.equal(app.store.getJob(first.id).status, "completed");
+  assert.deepEqual(app.store.getJob(first.id).result, { stdout: "first" });
+  assert.deepEqual(executions, ["first", "second"]);
+  assert.equal(deliveries, 2);
+  finish.resolve();
+  await worker.drainPromise;
+  assert.equal(app.store.getJob(second.id).status, "completed");
+});
+
+test("a missing result route does not discard an outcome for an active claim", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  let deliveries = 0;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname === "/v1/jobs/review/complete") {
+      if (++deliveries === 1) return Response.json({ error: "relay temporarily unavailable" }, { status: 503 });
+      if (deliveries === 2) return Response.json({ error: "result route not found" }, { status: 404 });
+    }
+    return relayFetch(url, options);
+  });
+  const execute = t.mock.method(worker, "runAgentTask", async () => ({ stdout: "result" }));
+  await worker.register();
+  const job = app.store.createJob({
+    id: "review", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "work" }
+  });
+
+  await assert.rejects(worker.handleJob(job), { status: 503 });
+  const retryError = await worker.reconcileCachedJobOutcomes().then(() => null, (error) => error);
+  await worker.reconcileWork();
+  await worker.drainPromise;
+
+  assert.equal(execute.mock.callCount(), 1);
+  assert.equal(retryError?.status, 404);
+  assert.equal(app.store.getJob(job.id).status, "completed");
+  assert.equal(deliveries, 3);
+});
+
 test("a worker keeps its result when a successful HTTP response does not confirm the job outcome", async (t) => {
   const responses = [
     { name: "missing job", receipt: {} },
@@ -1285,10 +1411,10 @@ test("pending replay replaces a requeued claim without a live event", async (t) 
 });
 
 test("pending work replays a requeued job while its old result is being retried", async (t) => {
-  for (const scenario of ["reconciliation discards the old result", "the relay rejects the queued resend", "the resend is already in flight"]) {
+  for (const scenario of ["reconciliation sees the requeue", "the relay rejects the in-flight resend", "a requeue event aborts the resend"]) {
     await t.test(scenario, async (t) => {
-      const reconcile = scenario === "reconciliation discards the old result";
-      const inFlight = scenario === "the resend is already in flight";
+      const requeueBeforeRetry = scenario === "reconciliation sees the requeue";
+      const liveRequeue = scenario === "a requeue event aborts the resend";
       t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 9, 23) });
       const app = createServer({ dbPath: ":memory:", token: "" });
       const worker = new Worker({
@@ -1304,7 +1430,7 @@ test("pending work replays a requeued job while its old result is being retried"
       const resendStarted = Promise.withResolvers();
       const request = worker.request.bind(worker);
       worker.request = async (path, options) => {
-        if (inFlight && path === `${route}/complete` && deliveries === 1) {
+        if (!requeueBeforeRetry && path === `${route}/complete` && deliveries === 1) {
           resendStarted.resolve();
           await releaseResend.promise;
         }
@@ -1335,19 +1461,30 @@ test("pending work replays a requeued job while its old result is being retried"
       });
       worker.enqueueWork("message", message);
       await messageStarted.promise;
-      await worker.reconcileCachedJobOutcomes();
-      if (inFlight) {
-        releaseMessage.resolve();
+      let retry;
+      if (!requeueBeforeRetry) {
+        retry = worker.reconcileCachedJobOutcomes();
         await resendStarted.promise;
+      }
+      if (liveRequeue) {
+        releaseMessage.resolve();
+        await worker.drainPromise;
       }
 
       app.store.markStale(0);
-      assert.deepEqual(app.store.requeueStaleJobs().map(({ id }) => id), [job.id]);
+      const requeued = app.store.requeueStaleJobs();
+      assert.deepEqual(requeued.map(({ id }) => id), [job.id]);
       await worker.sendHeartbeat();
-      await worker.replayPending();
-      if (reconcile) await worker.reconcileCachedJobOutcomes();
-      releaseMessage.resolve();
+      if (liveRequeue) {
+        worker.handleEvent({ event: "job.queued", data: requeued[0] });
+        assert.equal(worker.pendingWork.has(`job:${job.id}`), true);
+      } else {
+        if (requeueBeforeRetry) await worker.reconcileCachedJobOutcomes();
+        await worker.replayPending();
+      }
       releaseResend.resolve();
+      await retry;
+      releaseMessage.resolve();
       await worker.drainPromise;
 
       const completed = (await jsonRequest(app, "GET", route)).job;
@@ -1355,8 +1492,8 @@ test("pending work replays a requeued job while its old result is being retried"
       assert.equal(completed.attempts, 2);
       assert.deepEqual(completed.result, { stdout: "attempt 2" });
       assert.equal(executions, 2);
-      assert.equal(deliveries, reconcile ? 2 : 3);
-      assert.equal(requests.filter(({ path }) => path === "/v1/pending").length, 1);
+      assert.equal(deliveries, requeueBeforeRetry || liveRequeue ? 2 : 3);
+      assert.equal(requests.filter(({ path }) => path === "/v1/pending").length, liveRequeue ? 0 : 1);
     });
   }
 });
@@ -1390,12 +1527,13 @@ test("pending replay preserves a retry while the failure response is in flight",
       const { job } = await jsonRequest(app, "POST", "/v1/jobs", {
         id: "retry", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: "work" }
       });
+      let retry;
       if (resend) {
         const lostFailure = assert.rejects(worker.handleJob(job), /request timed out/);
         await nextTurn();
         await advanceTime(t, 30_000);
         await lostFailure;
-        await worker.reconcileCachedJobOutcomes();
+        retry = worker.reconcileCachedJobOutcomes();
       } else {
         worker.enqueueWork("job", job);
       }
@@ -1404,6 +1542,7 @@ test("pending replay preserves a retry while the failure response is in flight",
       assert.equal(app.store.getJob(job.id).attempts, 1);
       if (replay) await worker.replayPending();
       await advanceTime(t, 1000);
+      await retry;
       await worker.drainPromise;
 
       const completed = app.store.getJob(job.id);

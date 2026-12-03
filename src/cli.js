@@ -257,10 +257,12 @@ function printJob(job) {
 
 async function getJob(server, id, headers, signal) {
   const result = await requestJson(`${server}/v1/jobs/${encodeURIComponent(id)}`, { headers, signal });
-  if (!isJobStatus(result?.job?.status)) {
+  const job = result?.job;
+  if (!isJobStatus(job?.status)) {
     throw new Error("relay returned an invalid job status");
   }
-  return result.job;
+  if (job.id !== id) throw new Error(`relay returned a status receipt without the expected job ID ${id}`);
+  return job;
 }
 
 async function waitForJob(server, id, { headers, timeoutMs, initialJob = null }) {

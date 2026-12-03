@@ -282,6 +282,7 @@ test("permanent job status errors and single-shot requests do not retry", async 
   const unavailable = () => Response.json({ error: "temporary relay failure" }, {
     status: 503, headers: { "Retry-After": "1" }
   });
+  const wrongJob = () => Response.json({ job: { id: "other", status: "completed" } });
   const cases = [
     ["missing job", wait, () => Response.json({ error: "job not found" }, { status: 404 }), /job not found/],
     ["unauthorized", wait, () => Response.json({ error: "unauthorized" }, {
@@ -289,6 +290,9 @@ test("permanent job status errors and single-shot requests do not retry", async 
     }), /unauthorized/],
     ["invalid JSON", wait, () => new Response("not JSON"), /response is not valid JSON/],
     ["invalid job", wait, () => Response.json({ job: { id: "job" } }), /invalid job status/],
+    ["different job during wait", wait, wrongJob, /expected job ID job/],
+    ["different job on status", ["status"], wrongJob, /expected job ID job/],
+    ["missing job ID on zero wait", ["wait", "--wait-ms", "0"], () => Response.json({ job: { status: "completed" } }), /expected job ID job/],
     ["unexpected error", wait, () => { throw new TypeError("unexpected error"); }, /unexpected error/],
     ["status", ["status"], unavailable, /temporary relay failure/],
     ["zero wait", ["wait", "--wait-ms", "0"], unavailable, /temporary relay failure/]
@@ -296,13 +300,14 @@ test("permanent job status errors and single-shot requests do not retry", async 
   for (const [name, args, read, error] of cases) await t.test(name, async (t) => {
     const previousExitCode = process.exitCode;
     t.after(() => { process.exitCode = previousExitCode; });
-    t.mock.method(console, "log", () => {});
+    const output = t.mock.method(console, "log", () => {});
     const diagnostics = t.mock.method(console, "error", () => {});
     const fetch = t.mock.method(globalThis, "fetch", async () => read());
 
     await main(["task", ...args, "--server", "http://relay", "--job-id", "job"]);
 
     assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(output.mock.callCount(), 0);
     assert.equal(process.exitCode, 1);
     assert.match(diagnostics.mock.calls[0].arguments[0], error);
   });
@@ -413,29 +418,37 @@ test("inline arguments preserve equals signs in prompts and URLs", () => {
 });
 
 test("task submission prints the durable job receipt when polling fails", async (t) => {
-  const previousExitCode = process.exitCode;
-  t.after(() => { process.exitCode = previousExitCode; });
-  const output = t.mock.method(console, "log", () => {});
-  const diagnostics = t.mock.method(console, "error", () => {});
-  let submitted;
-  const fetch = t.mock.method(globalThis, "fetch", async (_url, { method, body }) => {
-    if (method === "POST") {
-      submitted = { id: JSON.parse(body).id, status: "queued" };
-      return Response.json({ job: submitted }, { status: 201 });
-    }
-    return Response.json({ error: "status route unavailable" }, { status: 404 });
+  const failures = [
+    ["status route unavailable", () => Response.json({ error: "status route unavailable" }, { status: 404 }), /status route unavailable/],
+    ["different job in the status receipt", () => Response.json({ job: { id: "other", status: "completed" } }), /expected job ID/]
+  ];
+  for (const [name, read, error] of failures) await t.test(name, async (t) => {
+    const previousExitCode = process.exitCode;
+    t.after(() => { process.exitCode = previousExitCode; });
+    const output = t.mock.method(console, "log", () => {});
+    const diagnostics = t.mock.method(console, "error", () => {});
+    let submitted;
+    const fetch = t.mock.method(globalThis, "fetch", async (_url, { method, body }) => {
+      if (method === "POST") {
+        submitted = { id: JSON.parse(body).id, status: "queued" };
+        return Response.json({ job: submitted }, { status: 201 });
+      }
+      return read();
+    });
+
+    await main(["task", "--server", "http://relay", "--target-agent", "worker", "--prompt", "inspect"]);
+
+    assert.deepEqual(fetch.mock.calls.map(({ arguments: [url, { method }] }) => [method, url]), [
+      ["POST", "http://relay/v1/jobs"], ["GET", `http://relay/v1/jobs/${submitted.id}`]
+    ]);
+    assert.equal(process.exitCode, 1);
+    assert.equal(output.mock.callCount(), 1);
+    assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), submitted);
+    const diagnostic = diagnostics.mock.calls[0].arguments[0];
+    assert.match(diagnostic, /was submitted but waiting failed/);
+    assert.match(diagnostic, error);
+    assert.ok(diagnostic.includes(submitted.id));
   });
-
-  await main(["task", "--server", "http://relay", "--target-agent", "worker", "--prompt", "inspect"]);
-
-  assert.deepEqual(fetch.mock.calls.map(({ arguments: [url, { method }] }) => [method, url]), [
-    ["POST", "http://relay/v1/jobs"], ["GET", `http://relay/v1/jobs/${submitted.id}`]
-  ]);
-  assert.equal(process.exitCode, 1);
-  assert.equal(output.mock.callCount(), 1);
-  assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), submitted);
-  assert.match(diagnostics.mock.calls[0].arguments[0], /was submitted but waiting failed: status route unavailable/);
-  assert.ok(diagnostics.mock.calls[0].arguments[0].includes(submitted.id));
 });
 
 test("task submission retries an ambiguous POST with the same durable ID", async (t) => {
