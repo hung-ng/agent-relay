@@ -218,6 +218,47 @@ test("worker reconnect and heartbeat honor bounded retry delays from registratio
   }
 });
 
+test("brief successful event responses keep backing off until a stream stays open", async (t) => {
+  const start = Date.UTC(2026, 9, 23);
+  enableRegistrationTimers(t, start);
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", logger: { error() {} } });
+  t.after(async () => { await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  const connections = [];
+  let stable;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname === "/v1/events") {
+      connections.push(performance.now());
+      if (connections.length <= 3) return new Response("");
+      if (connections.length === 4) {
+        return new Response(new ReadableStream({ start(controller) { stable = controller; } }));
+      }
+    }
+    return relayFetch(url, options);
+  });
+
+  await worker.start();
+  await nextTurn();
+  await advanceTime(t, 1000);
+  await advanceTime(t, 1999);
+  assert.deepEqual(connections, [0, 1000]);
+  await advanceTime(t, 1);
+  await advanceTime(t, 3999);
+  assert.deepEqual(connections, [0, 1000, 3000]);
+  await advanceTime(t, 1);
+  assert.deepEqual(connections, [0, 1000, 3000, 7000]);
+
+  await advanceTime(t, 15_000);
+  stable.close();
+  await nextTurn();
+  await advanceTime(t, 999);
+  assert.deepEqual(connections, [0, 1000, 3000, 7000]);
+  await advanceTime(t, 1);
+  assert.deepEqual(connections, [0, 1000, 3000, 7000, 23_000]);
+});
+
 test("event reconnect honors Retry-After and releases the failed response before waiting", async (t) => {
   for (const [status, retryAfter, delayMs] of [[429, 3, 3000], [503, 600, 300_000], [403, 3, 1000]]) {
     await t.test(`HTTP ${status} with Retry-After ${retryAfter}`, async (t) => {

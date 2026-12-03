@@ -1,9 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { renameSync, symlinkSync, truncateSync } from "node:fs";
-import fs from "node:fs/promises";
-import { access, chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
+import { access, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "../src/server.js";
@@ -15,35 +12,71 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { backupDatabase } from "../scripts/backup-db.mjs";
 import { checkRelay, runMonitor } from "../scripts/monitor-relay.mjs";
 
-async function pauseBackupAfterVacuum(t, { dbPath, backupDir, stamp }) {
-  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+function backupPreloadEnv(hook) {
+  const preload = `
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { writeSync } from 'node:fs';
-const exec = DatabaseSync.prototype.exec;
-DatabaseSync.prototype.exec = function (sql) {
-  const result = exec.call(this, sql);
-  if (sql.startsWith('VACUUM INTO ')) {
-    writeSync(1, 'vacuum complete');
+import { renameSync, symlinkSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+if (typeof process.send === 'function') {
+  ${hook}
+  syncBuiltinESMExports();
+}
+`;
+  return { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=data:text/javascript,${encodeURIComponent(preload)}`.trim() };
+}
+
+async function backupWithPreload(options, hook) {
+  const original = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = backupPreloadEnv(hook).NODE_OPTIONS;
+  try {
+    return await backupDatabase(options);
+  } finally {
+    if (original === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = original;
+  }
+}
+
+async function pauseBackupBeforePublish(t, { dbPath, backupDir, stamp }) {
+  const env = backupPreloadEnv(`
+const rename = fs.rename;
+fs.rename = async (source, destination) => {
+  if (source.endsWith('.db.partial')) {
+    writeSync(1, String(process.pid));
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
   }
-  return result;
+  return rename(source, destination);
 };
+`);
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
 const { backupDatabase } = await import(process.argv[1]);
 await backupDatabase({ dbPath: process.argv[2], backupDir: process.argv[3], clock: () => new Date(process.argv[4]) });
-`, new URL("../scripts/backup-db.mjs", import.meta.url).href, dbPath, backupDir, stamp], { stdio: ["ignore", "pipe", "pipe"] });
+`, new URL("../scripts/backup-db.mjs", import.meta.url).href, dbPath, backupDir, stamp], { env, stdio: ["ignore", "pipe", "pipe"] });
   const exited = once(child, "exit");
   let stderr = "";
   child.stderr.on("data", (data) => { stderr += data; });
+  let workerPid;
+  const kill = () => {
+    if (workerPid) {
+      process.kill(workerPid, "SIGKILL");
+      workerPid = null;
+    }
+  };
   t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (workerPid) kill();
+    else if (workerPid === undefined && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await exited;
   });
   const [ready] = await Promise.race([
     once(child.stdout, "data", { signal: AbortSignal.timeout(2000) }),
-    exited.then(([code, signal]) => { throw new Error(`backup exited before VACUUM completed: ${code ?? signal}\n${stderr}`); })
+    exited.then(([code, signal]) => { throw new Error(`backup exited before publication: ${code ?? signal}\n${stderr}`); })
   ]);
-  assert.equal(ready.toString(), "vacuum complete");
-  return { child, exited };
+  assert.match(ready.toString(), /^\d+$/);
+  workerPid = Number(ready);
+  return { kill, exited };
 }
 
 test("backs up SQLite data, prunes old snapshots, and preserves manual copies", async (t) => {
@@ -236,45 +269,43 @@ test("a backup rejects a hard-linked source that switches to WAL during backup",
     });
     await link(dbPath, hardPath);
 
-    const switchToWal = async () => {
-      const writer = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    const writerCode = `
         import { DatabaseSync } from "node:sqlite";
         const database = new DatabaseSync(process.argv[1]);
         database.exec("PRAGMA journal_mode = WAL; INSERT INTO samples VALUES ('only-in-wal')");
         // Leave the committed row in the WAL by exiting without closing the connection.
         process.exit(0);
-      `, dbPath], { encoding: "utf8", timeout: 2000 });
+    `;
+    const switchToWal = `
+    function switchToWal() {
+      const writer = spawnSync(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(writerCode)}, ${JSON.stringify(dbPath)}], {
+        encoding: "utf8", timeout: 2000
+      });
       assert.ifError(writer.error);
       assert.equal(writer.status, 0, writer.stderr);
-      assert.ok((await stat(`${dbPath}-wal`)).size > 0);
-    };
-    let changeMode;
-    if (stage === "before opening source") {
+    }
+    `;
+    const hook = stage === "before opening source" ? `
       const originalStat = fs.stat;
       let sourceStats = 0;
-      changeMode = t.mock.method(fs, "stat", async (filename, ...options) => {
+      fs.stat = async (filename, ...options) => {
         // The third stat revalidates the source after reading its header.
-        if (filename === hardPath && ++sourceStats === 3) await switchToWal();
+        if (filename === ${JSON.stringify(hardPath)} && ++sourceStats === 3) switchToWal();
         return originalStat(filename, ...options);
-      });
-    } else {
-      const originalWrite = fs.writeFile;
-      changeMode = t.mock.method(fs, "writeFile", async (filename, ...options) => {
-        if (typeof filename === "string" && filename.endsWith(".db.partial")) await switchToWal();
-        return originalWrite(filename, ...options);
-      });
-    }
-    syncBuiltinESMExports();
-    try {
-      await assert.rejects(backupDatabase({
-        dbPath: hardPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
-      }), /cannot back up a WAL database with multiple hard links/);
-      assert.deepEqual((await readdir(backupDir)).filter((name) => /\.db(?:\.partial)?$/.test(name)),
-        [path.basename(previous.path)]);
-    } finally {
-      changeMode.mock.restore();
-      syncBuiltinESMExports();
-    }
+      };
+    ` : `
+      const originalOpen = fs.open;
+      fs.open = async (filename, flags, ...options) => {
+        if (typeof filename === "string" && filename.endsWith(".db.partial") && flags === "wx") switchToWal();
+        return originalOpen(filename, flags, ...options);
+      };
+    `;
+    await assert.rejects(backupWithPreload({
+      dbPath: hardPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+    }, switchToWal + hook), /cannot back up a WAL database with multiple hard links/);
+    assert.ok((await stat(`${dbPath}-wal`)).size > 0);
+    assert.deepEqual((await readdir(backupDir)).filter((name) => /\.db(?:\.partial)?$/.test(name)),
+      [path.basename(previous.path)]);
   });
 });
 
@@ -298,30 +329,21 @@ test("backup keeps the previous snapshot if the new snapshot cannot be flushed",
       const store = new Store(dbPath);
       store.registerAgent({ id: "new-worker", hostId: "host" });
       store.close();
-      const destination = await realpath(backupDir);
-      const partial = path.join(destination, "agent-relay-20261021T120000000Z.db.partial");
-      const failedPath = target === "snapshot file" ? partial : destination;
+      const targetCondition = target === "snapshot file" ? 'filename.endsWith(".db.partial")' : 'filename === "."';
+      const hook = `
       const open = fs.open;
-      const openBackup = t.mock.method(fs, "open", async (filename, ...options) => {
+      fs.open = async (filename, ...options) => {
         const handle = await open(filename, ...options);
-        if (filename === failedPath) {
-          return {
-            sync: async () => { throw new Error(`${target} sync failed`); },
-            close: () => handle.close()
-          };
+        if (typeof filename === "string" && ${targetCondition}) {
+          handle.sync = async () => { throw new Error(${JSON.stringify(`${target} sync failed`)}); };
         }
         return handle;
-      });
-      syncBuiltinESMExports();
-      try {
-        await assert.rejects(backupDatabase({
-          dbPath, backupDir, retention: 1,
-          clock: () => new Date(repeatsTimestamp ? "2026-10-20T12:00:00.000Z" : "2026-10-21T12:00:00.000Z")
-        }), { message: `${target} sync failed` });
-      } finally {
-        openBackup.mock.restore();
-        syncBuiltinESMExports();
-      }
+      };
+      `;
+      await assert.rejects(backupWithPreload({
+        dbPath, backupDir, retention: 1,
+        clock: () => new Date(repeatsTimestamp ? "2026-10-20T12:00:00.000Z" : "2026-10-21T12:00:00.000Z")
+      }, hook), { message: `${target} sync failed` });
 
       assert.ok((await readFile(previous.path)).equals(previousContents), "previous snapshot content changed");
       assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".partial")), []);
@@ -373,15 +395,15 @@ test("a source truncated during backup cannot displace the last copy", async (t)
   store.registerAgent({ id: "worker", hostId: "host" });
   store.close();
   const initial = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
-  const originalExec = DatabaseSync.prototype.exec;
-  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
-    if (sql.startsWith("VACUUM INTO ")) truncateSync(dbPath);
-    return originalExec.call(this, sql);
-  });
-
-  await assert.rejects(backupDatabase({
+  await assert.rejects(backupWithPreload({
     dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
-  }));
+  }, `
+  const exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function (sql) {
+    if (sql.startsWith("VACUUM INTO ")) truncateSync(${JSON.stringify(dbPath)});
+    return exec.call(this, sql);
+  };
+  `));
 
   assert.deepEqual((await readdir(backupDir)).filter((name) => !name.startsWith(".")), [path.basename(initial.path)]);
   const snapshot = new DatabaseSync(initial.path, { readOnly: true });
@@ -398,15 +420,15 @@ test("truncating a schema-free database during backup preserves the last copy", 
   database.exec("PRAGMA user_version = 1");
   database.close();
   const initial = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
-  const originalExec = DatabaseSync.prototype.exec;
-  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
-    if (sql.startsWith("VACUUM INTO ")) truncateSync(dbPath);
-    return originalExec.call(this, sql);
-  });
-
-  await assert.rejects(backupDatabase({
+  await assert.rejects(backupWithPreload({
     dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
-  }), /source database file is empty/);
+  }, `
+  const exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function (sql) {
+    if (sql.startsWith("VACUUM INTO ")) truncateSync(${JSON.stringify(dbPath)});
+    return exec.call(this, sql);
+  };
+  `), /source database file is empty/);
   assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".db")), [path.basename(initial.path)]);
 });
 
@@ -426,15 +448,15 @@ test("a replaced source path cannot cause retention to unlink the original sourc
   await link(original, dbPath);
   const before = await readFile(original);
   const initial = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
-  const originalExec = DatabaseSync.prototype.exec;
-  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
-    if (sql.includes("BEGIN EXCLUSIVE")) renameSync(replacement, dbPath);
-    return originalExec.call(this, sql);
-  });
-
-  await assert.rejects(backupDatabase({
+  await assert.rejects(backupWithPreload({
     dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
-  }), /source database was replaced during backup/);
+  }, `
+  const exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function (sql) {
+    if (sql.includes("BEGIN EXCLUSIVE")) renameSync(${JSON.stringify(replacement)}, ${JSON.stringify(dbPath)});
+    return exec.call(this, sql);
+  };
+  `), /source database was replaced during backup/);
   assert.deepEqual(await readFile(original), before);
   assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".db")).sort(),
     [path.basename(original), path.basename(initial.path)].sort());
@@ -447,23 +469,18 @@ test("retention preserves a source restored from an older backup during publish"
   const backupDir = path.join(root, "backups");
   new Store(dbPath).close();
   const previous = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+  await assert.rejects(backupWithPreload({
+    dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+  }, `
   const rename = fs.rename;
-  const publish = t.mock.method(fs, "rename", async (source, destination) => {
+  fs.rename = async (source, destination) => {
     await rename(source, destination);
     if (source.endsWith(".db.partial")) {
-      await rename(dbPath, `${dbPath}.old`);
-      await symlink(previous.path, dbPath);
+      await rename(${JSON.stringify(dbPath)}, ${JSON.stringify(`${dbPath}.old`)});
+      await fs.symlink(${JSON.stringify(previous.path)}, ${JSON.stringify(dbPath)});
     }
-  });
-  syncBuiltinESMExports();
-  try {
-    await assert.rejects(backupDatabase({
-      dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
-    }), /source database was replaced during backup/);
-  } finally {
-    publish.mock.restore();
-    syncBuiltinESMExports();
-  }
+  };
+  `), /source database was replaced during backup/);
   assert.equal((await stat(dbPath)).ino, (await stat(previous.path)).ino);
 });
 
@@ -490,25 +507,60 @@ test("backup preserves both directories when its destination is retargeted durin
   const previousName = path.basename(previous.path);
   const previousContents = await readFile(previous.path);
   const foreignContents = await readFile(foreignPartial);
-  const originalExec = DatabaseSync.prototype.exec;
-  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
-    const result = originalExec.call(this, sql);
+  await assert.rejects(backupWithPreload({
+    dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+  }, `
+  const exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function (sql) {
+    const result = exec.call(this, sql);
     if (sql.startsWith("VACUUM INTO ")) {
-      const nextLink = `${backupDir}.next`;
-      symlinkSync(otherDir, nextLink);
-      renameSync(nextLink, backupDir);
+      const nextLink = ${JSON.stringify(`${backupDir}.next`)};
+      symlinkSync(${JSON.stringify(otherDir)}, nextLink);
+      renameSync(nextLink, ${JSON.stringify(backupDir)});
     }
     return result;
-  });
-
-  await assert.rejects(backupDatabase({
-    dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
-  }), /backup directory was replaced during backup/);
+  };
+  `), /backup directory was replaced during backup/);
 
   assert.deepEqual(await readdir(otherDir), [partialName]);
   assert.deepEqual(await readFile(foreignPartial), foreignContents);
   assert.deepEqual(await readFile(path.join(originalDir, previousName)), previousContents);
   assert.deepEqual((await readdir(originalDir)).sort(), [".backup-lock.sqlite", previousName]);
+});
+
+test("backup never publishes to a physical directory swapped during the final rename", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-directory-swap-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  const movedDir = path.join(root, "moved-backups");
+  const replacementDir = path.join(root, "replacement-backups");
+  new Store(dbPath).close();
+  const previous = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+  const previousContents = await readFile(previous.path);
+  const partialName = "agent-relay-20261021T120000000Z.db.partial";
+  await mkdir(replacementDir);
+  await writeFile(path.join(replacementDir, partialName), "decoy partial");
+  await writeFile(path.join(replacementDir, path.basename(previous.path)), "decoy previous");
+
+  await assert.rejects(backupWithPreload({
+    dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+  }, `
+  const rename = fs.rename;
+  fs.rename = async (source, destination) => {
+    if (source.endsWith(".db.partial")) {
+      await rename(${JSON.stringify(backupDir)}, ${JSON.stringify(movedDir)});
+      await rename(${JSON.stringify(replacementDir)}, ${JSON.stringify(backupDir)});
+    }
+    return rename(source, destination);
+  };
+  `), /backup directory was replaced during backup/);
+
+  const previousName = path.basename(previous.path);
+  assert.deepEqual(await readFile(path.join(movedDir, previousName)), previousContents);
+  assert.deepEqual((await readdir(backupDir)).sort(), [previousName, partialName]);
+  assert.equal(await readFile(path.join(backupDir, previousName), "utf8"), "decoy previous");
+  assert.equal(await readFile(path.join(backupDir, partialName), "utf8"), "decoy partial");
 });
 
 test("recovers a backup lock left by a dead process", async () => {
@@ -565,11 +617,11 @@ test("a backup cleans partial snapshots from repeated crashes and preserves unre
   await mkdir(path.join(backupDir, directory));
 
   for (const day of [20, 21]) {
-    const { child, exited } = await pauseBackupAfterVacuum(t, { dbPath, backupDir, stamp: `2026-10-${day}T12:00:00.000Z` });
+    const { kill, exited } = await pauseBackupBeforePublish(t, { dbPath, backupDir, stamp: `2026-10-${day}T12:00:00.000Z` });
     const partialPath = path.join(backupDir, `agent-relay-202610${day}T120000000Z.db.partial`);
     assert.ok((await stat(partialPath)).size >= 262144);
     assert.equal((await stat(partialPath)).mode & 0o777, 0o600);
-    child.kill("SIGKILL");
+    kill();
     await exited;
   }
 
@@ -809,6 +861,35 @@ test("monitor rejects a false health result even when the worker is online", asy
   }
 });
 
+test("a crash during copying removes private staging and keeps the prior backup", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-staging-crash-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  const marker = path.join(root, "staged-path");
+  new Store(dbPath).close();
+  const keep = { dbPath, backupDir, retention: 1 };
+  const previous = await backupDatabase({ ...keep, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+  const contents = await readFile(previous.path);
+  const next = { ...keep, clock: () => new Date("2026-10-21T12:00:00.000Z") };
+  await assert.rejects(backupWithPreload(next, `
+const exec = DatabaseSync.prototype.exec;
+DatabaseSync.prototype.exec = function (sql) {
+  const result = exec.call(this, sql);
+  if (sql.startsWith("VACUUM INTO '")) {
+    writeFileSync(${JSON.stringify(marker)}, sql.slice("VACUUM INTO '".length, -1).replaceAll("''", "'"), { flag: 'wx' });
+    process.kill(process.pid, 'SIGKILL');
+  }
+  return result;
+};
+`), /backup process exited without a result/);
+  const stagingDirectory = path.dirname(await readFile(marker, "utf8"));
+  await assert.rejects(access(stagingDirectory), { code: "ENOENT" });
+  assert.deepEqual(await readFile(previous.path), contents);
+  const recovered = await backupDatabase(next);
+  assert.deepEqual((await readdir(backupDir)).filter((name) => /\.db(?:\.partial)?$/.test(name)), [path.basename(recovered.path)]);
+});
+
 test("backup locks exclude concurrent processes and release after a crash", { timeout: 5000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-mutex-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -816,14 +897,14 @@ test("backup locks exclude concurrent processes and release after a crash", { ti
   const backupDir = path.join(root, "backups");
   const store = new Store(dbPath);
   store.close();
-  const { child, exited } = await pauseBackupAfterVacuum(t, { dbPath, backupDir, stamp: "2026-10-21T12:00:00.000Z" });
+  const { kill, exited } = await pauseBackupBeforePublish(t, { dbPath, backupDir, stamp: "2026-10-21T12:00:00.000Z" });
   const partialPath = path.join(backupDir, "agent-relay-20261021T120000000Z.db.partial");
   const partial = await readFile(partialPath);
   await rm(path.join(backupDir, ".backup.lock"), { force: true });
   await assert.rejects(backupDatabase({ dbPath, backupDir, clock: () => new Date("2026-10-22T12:00:00.000Z") }), /backup is already running/);
   assert.deepEqual(await readFile(partialPath), partial);
   assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".partial")), [path.basename(partialPath)]);
-  child.kill("SIGKILL");
+  kill();
   await exited;
   assert.equal((await backupDatabase({ dbPath, backupDir })).integrity, "ok");
 });

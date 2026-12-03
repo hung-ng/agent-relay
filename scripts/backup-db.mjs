@@ -1,10 +1,12 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process";
+import { execFile, fork } from "node:child_process";
+import { createReadStream } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { chmod, lstat, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, unlink } from "node:fs/promises";
 import { preparePrivateLockFile, sqliteFilename } from "../src/files.js";
 
 const execFileAsync = promisify(execFile);
@@ -12,6 +14,7 @@ const BACKUP_FILENAME = /^agent-relay-\d{8}T\d{9}Z\.db$/;
 const PARTIAL_SUFFIX = ".partial";
 const ROLLBACK_JOURNAL_SUFFIX = "-journal";
 const HARD_LINKED_WAL_ERROR = "cannot back up a WAL database with multiple hard links";
+const LOCK_FILENAME = ".backup-lock.sqlite";
 
 export async function backupDatabase({
   dbPath = process.env.AGENT_RELAY_DB ?? path.resolve("data/agent-relay.db"),
@@ -23,19 +26,73 @@ export async function backupDatabase({
   const keep = Math.max(1, Number.isFinite(retention) ? Math.floor(retention) : 7);
   const timestamp = clock().getTime();
   await mkdir(backupDir, { recursive: true, mode: 0o700 });
-  // The lock and snapshot must stay in one physical directory if a symlink changes.
   const directory = await realpath(backupDir);
-  const directoryIdentity = await stat(directory, { bigint: true });
-  const checkDestination = async () => {
+  const { dev, ino } = await stat(directory, { bigint: true });
+  const directoryIdentity = { dev, ino };
+  const sourcePath = absolutePath(dbPath);
+  const source = await readSourceIdentity(sourcePath);
+  const stagingDirectory = await createStagingDirectory(directory, absolutePath(tmpdir()));
+  try {
+    const { name, ...result } = await runBackupChild(directory, {
+      dbPath: sourcePath, sourceIdentity: { dev: source.dev, ino: source.ino },
+      requestedDir: absolutePath(backupDir), stagingDirectory, directory, directoryIdentity, timestamp, keep
+    });
     await checkBackupDirectory(backupDir, directoryIdentity);
-    if (directory !== backupDir) await checkBackupDirectory(directory, directoryIdentity);
+    return { path: path.join(backupDir, name), ...result };
+  } finally {
+    // The caller can clean up staging even when the operation process is killed.
+    await rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function absolutePath(filename) {
+  if (filename instanceof URL) return fileURLToPath(filename);
+  const cwd = process.cwd();
+  const prefix = cwd.endsWith(path.sep) ? cwd : `${cwd}${path.sep}`;
+  if (Buffer.isBuffer(filename)) {
+    return path.isAbsolute(filename.toString("latin1")) ? filename : Buffer.concat([Buffer.from(prefix), filename]);
+  }
+  if (process.platform === "win32") return path.resolve(filename);
+  return path.isAbsolute(filename) ? filename : `${prefix}${filename}`;
+}
+
+function runBackupChild(cwd, request) {
+  return new Promise((resolve, reject) => {
+    // A private cwd keeps relative filesystem operations on the locked inode even after a directory rename.
+    const child = fork(fileURLToPath(import.meta.url), ["--backup-child"], {
+      cwd, serialization: "advanced", execArgv: [], stdio: ["ignore", "inherit", "inherit", "ipc"]
+    });
+    let response;
+    child.once("message", (message) => { response = message; });
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      if (response?.error) reject(Object.assign(new Error(response.error.message), response.error));
+      else if (code === 0 && response?.result) resolve(response.result);
+      else reject(new Error(`backup process exited without a result (${signal ?? code})`));
+    });
+    child.send(request, (error) => {
+      if (!error) return;
+      child.kill();
+      reject(error);
+    });
+  });
+}
+
+async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, stagingDirectory, directory, directoryIdentity, timestamp, keep }) {
+  const checkDestination = async () => {
+    if (!process.connected) throw new Error("backup caller disconnected");
+    await checkBackupDirectory(".", directoryIdentity);
+    await checkBackupDirectory(requestedDir, directoryIdentity);
   };
-  const sourceIdentity = await readSourceIdentity(dbPath);
   let source;
   let release;
-  let ownedPartialPath;
+  let ownedPartial;
   try {
-    release = acquireMutex(path.join(directory, ".backup-lock.sqlite"));
+    await readSourceIdentity(dbPath, sourceIdentity);
+    await checkDestination();
+    await checkBackupDirectory(directory, directoryIdentity);
+    release = acquireMutex(directory);
+    await checkBackupDirectory(directory, directoryIdentity);
     await checkDestination();
     const currentSource = await checkSourceForBackup(dbPath, sourceIdentity);
     source = new DatabaseSync(sqliteFilename(dbPath), { readOnly: true });
@@ -48,49 +105,64 @@ export async function backupDatabase({
       throw new Error("source database file is empty");
     }
     const sourceHasSchema = hasSchema(source);
-    await cleanPartialBackups(directory, dbPath, sourceIdentity, checkDestination);
-    const { backupPath, partialPath } = await findBackupPaths(directory, timestamp, sourceIdentity);
+    await cleanPartialBackups(dbPath, sourceIdentity, checkDestination);
+    const { backupPath, partialPath } = await findBackupPaths(timestamp, sourceIdentity);
+    // SQLite may expand a relative name to an absolute path, so its output stays outside the destination tree.
+    const stagedSnapshot = path.join(stagingDirectory, "snapshot.db");
     await checkDestination();
-    await writeFile(partialPath, "", { flag: "wx", mode: 0o600 });
-    ownedPartialPath = partialPath;
-    source.exec(`VACUUM INTO '${escapeSqlString(sqliteFilename(partialPath))}'`);
-    source.close();
-    source = null;
+    const partial = await open(partialPath, "wx", 0o600);
+    let integrity;
+    try {
+      ownedPartial = { path: partialPath, identity: await partial.stat({ bigint: true }) };
+      source.exec(`VACUUM INTO '${escapeSqlString(stagedSnapshot)}'`);
+      source.close();
+      source = null;
 
-    await checkDestination();
-    const integrity = verifyIntegrity(partialPath, sourceHasSchema);
-    if (integrity !== "ok") throw new Error(`backup integrity check failed: ${integrity}`);
-    await chmod(partialPath, 0o600);
-    await syncPath(partialPath, "r+");
+      await checkDestination();
+      integrity = verifyIntegrity(stagedSnapshot, sourceHasSchema);
+      if (integrity !== "ok") throw new Error(`backup integrity check failed: ${integrity}`);
+      await partial.writeFile(createReadStream(stagedSnapshot));
+      await partial.chmod(0o600);
+      await partial.sync();
+    } finally { await partial.close(); }
+    await rm(stagingDirectory, { recursive: true, force: true });
     // A writer could change journal mode after the source was opened.
     await checkSourceForBackup(dbPath, sourceIdentity);
     await checkDestination();
+    if (!await stillOwnsPartial(ownedPartial)) throw new Error("backup partial was replaced during backup");
     await rename(partialPath, backupPath);
-    ownedPartialPath = null;
+    ownedPartial = null;
     await checkDestination();
-    if (process.platform === "darwin" || process.platform === "linux") await syncPath(directory, "r");
+    if (process.platform === "darwin" || process.platform === "linux") await syncPath(".", "r");
 
-    const backupName = path.basename(backupPath);
-    const removed = await pruneBackups(directory, keep, backupName, dbPath, sourceIdentity, checkDestination);
+    const removed = await pruneBackups(keep, backupPath, dbPath, sourceIdentity, checkDestination);
     await checkDestination();
-    return { path: path.join(backupDir, backupName), integrity, removed, retained: keep };
+    return { name: backupPath, integrity, removed, retained: keep };
   } finally {
     try {
       source?.close();
     } finally {
       try {
-        if (ownedPartialPath) {
-          await checkBackupDirectory(directory, directoryIdentity).then(() => unlink(ownedPartialPath)).catch(() => {});
+        if (ownedPartial) {
+          await stillOwnsPartial(ownedPartial).then((owned) => owned && unlink(ownedPartial.path)).catch(() => {});
         }
+        if (stagingDirectory) await rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
       } finally { release?.(); }
     }
   }
 }
 
-async function findBackupPaths(backupDir, timestamp, sourceIdentity) {
+async function createStagingDirectory(destination, temporaryRoot) {
+  const root = await realpath(temporaryRoot);
+  const relative = path.relative(destination, root);
+  const outsideDestination = path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`);
+  return mkdtemp(path.join(outsideDestination ? root : path.dirname(destination), "agent-relay-backup-"));
+}
+
+async function findBackupPaths(timestamp, sourceIdentity) {
   for (let time = timestamp; ; time += 1) {
     const stamp = new Date(time).toISOString().replace(/[-:]/g, "").replace(".", "");
-    const backupPath = path.join(backupDir, `agent-relay-${stamp}.db`);
+    const backupPath = `agent-relay-${stamp}.db`;
     const partialPath = `${backupPath}${PARTIAL_SUFFIX}`;
     const entry = await statIfExists(lstat, backupPath);
     const destination = entry?.isSymbolicLink() ? await statIfExists(stat, backupPath) : entry;
@@ -113,6 +185,11 @@ async function statIfExists(readStat, filename) {
 async function checkBackupDirectory(directory, expected) {
   const identity = await statIfExists(stat, directory);
   if (!identity || !sameFile(identity, expected)) throw new Error("backup directory was replaced during backup");
+}
+
+async function stillOwnsPartial({ path: filename, identity }) {
+  const entry = await statIfExists(lstat, filename);
+  return entry?.isFile() && sameFile(entry, identity);
 }
 
 async function syncPath(filename, flags) {
@@ -172,9 +249,12 @@ async function rejectHardLinkedWal(filename, identity) {
   }
 }
 
-function acquireMutex(filename) {
-  preparePrivateLockFile(filename, "backup lock");
-  const database = new DatabaseSync(sqliteFilename(filename));
+function acquireMutex(directory) {
+  preparePrivateLockFile(LOCK_FILENAME, "backup lock");
+  const lock = pathToFileURL(path.join(directory, LOCK_FILENAME));
+  // If the directory moves just as SQLite opens the lock, SQLite must not create a lock elsewhere.
+  lock.searchParams.set("mode", "rw");
+  const database = new DatabaseSync(lock.href);
   try {
     database.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
   } catch (error) {
@@ -192,18 +272,18 @@ function sameFile(left, right) {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
-async function cleanPartialBackups(backupDir, dbPath, sourceIdentity, checkDestination) {
-  for (const entry of await readdir(backupDir, { withFileTypes: true })) {
+async function cleanPartialBackups(dbPath, sourceIdentity, checkDestination) {
+  for (const entry of await readdir(".", { withFileTypes: true })) {
     if (!entry.isFile()) continue;
     const isJournal = entry.name.endsWith(ROLLBACK_JOURNAL_SUFFIX);
     const partialName = isJournal ? entry.name.slice(0, -ROLLBACK_JOURNAL_SUFFIX.length) : entry.name;
     if (!partialName.endsWith(PARTIAL_SUFFIX)) continue;
     if (!BACKUP_FILENAME.test(partialName.slice(0, -PARTIAL_SUFFIX.length))) continue;
-    const filename = path.join(backupDir, entry.name);
+    const filename = entry.name;
     const candidate = await stat(filename, { bigint: true });
     if (sameFile(candidate, sourceIdentity)) continue;
     if (isJournal) {
-      const partial = await statIfExists(stat, path.join(backupDir, partialName));
+      const partial = await statIfExists(stat, partialName);
       if (partial && sameFile(partial, sourceIdentity)) continue;
     }
     await readSourceIdentity(dbPath, sourceIdentity);
@@ -230,12 +310,12 @@ function verifyIntegrity(filename, sourceHasSchema) {
   }
 }
 
-async function pruneBackups(backupDir, retention, currentBackup, dbPath, sourceIdentity, checkDestination) {
+async function pruneBackups(retention, currentBackup, dbPath, sourceIdentity, checkDestination) {
   await readSourceIdentity(dbPath, sourceIdentity);
   const names = [];
-  for (const entry of await readdir(backupDir, { withFileTypes: true })) {
+  for (const entry of await readdir(".", { withFileTypes: true })) {
     if (!entry.isFile() || !BACKUP_FILENAME.test(entry.name) || entry.name === currentBackup) continue;
-    const candidate = await stat(path.join(backupDir, entry.name), { bigint: true });
+    const candidate = await stat(entry.name, { bigint: true });
     if (!sameFile(candidate, sourceIdentity)) names.push(entry.name);
   }
   names.sort().reverse();
@@ -243,12 +323,12 @@ async function pruneBackups(backupDir, retention, currentBackup, dbPath, sourceI
   const removed = [];
   for (const name of names.slice(0, retention)) {
     await checkDestination();
-    await chmod(path.join(backupDir, name), 0o600);
+    await chmod(name, 0o600);
   }
   for (const name of names.slice(retention)) {
     await readSourceIdentity(dbPath, sourceIdentity);
     await checkDestination();
-    await unlink(path.join(backupDir, name));
+    await unlink(name);
     removed.push(name);
   }
   return removed;
@@ -259,7 +339,18 @@ function escapeSqlString(value) {
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (isMain && process.argv[2] === "--backup-child" && process.send) {
+  process.once("message", async (request) => {
+    let response;
+    try {
+      response = { result: await backupInDirectory(request) };
+    } catch (error) {
+      const { message, code, errno, errcode } = error ?? {};
+      response = { error: { message: message ?? String(error), code, errno, errcode } };
+    }
+    if (process.connected) process.send(response, () => { if (process.connected) process.disconnect(); });
+  });
+} else if (isMain) {
   backupDatabase()
     .then((result) => console.log(JSON.stringify(result)))
     .catch((error) => {

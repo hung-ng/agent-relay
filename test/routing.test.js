@@ -337,6 +337,39 @@ test("dispatch selects an agent with the requested capability", async (t) => {
   assert.equal(bypassedWriteWorkflow.response.status, 409);
 });
 
+test("host dispatch skips legacy agent IDs that cannot be addressed", async (t) => {
+  const cases = [
+    ["truncates to a worker on another host", Buffer.from("outside\0legacy")],
+    ["truncates to a missing worker", Buffer.from("missing\0legacy")],
+    ["contains invalid UTF-8", Buffer.from([0x80])]
+  ];
+  for (const [name, legacyId] of cases) await t.test(name, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+    t.after(() => app.close());
+    const probe = { kind: "probe", capabilities: ["network.probe"] };
+    app.store.registerAgent({ id: "healthy", hostId: "source", ...probe });
+    app.store.registerAgent({ id: "outside", hostId: "unrelated", ...probe });
+    app.store.db.prepare("UPDATE agents SET last_seen = ? WHERE id = 'healthy'").run(new Date(Date.now() - 1000).toISOString());
+    const timestamp = new Date().toISOString();
+    app.store.db.prepare(`
+      INSERT INTO agents (id, host_id, kind, capabilities, last_seen, created_at)
+      VALUES (CAST(? AS TEXT), 'source', 'probe', '["network.probe"]', ?, ?)
+    `).run(legacyId, timestamp, timestamp);
+
+    const routing = { requested_by: "operator", source_host: "source" };
+    const http = await jsonRequest(app, "POST", "/v1/jobs", {
+      kind: "network.probe", payload: { checks: [] }, ...routing
+    });
+    assert.equal(http.response.status, 201);
+    assert.equal(http.value.job.target_agent, "healthy");
+    const mcp = await jsonRequest(app, "POST", "/mcp", {
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "run_probe", arguments: { checks: [], ...routing } }
+    });
+    assert.equal(mcp.response.status, 200);
+    assert.equal(mcp.value.result.structuredContent.target_agent, "healthy");
+  });
+});
+
 test("host dispatch chooses a compatible Codex worker before rejecting a workflow", async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "" });
   t.after(() => app.close());

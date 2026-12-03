@@ -26,7 +26,7 @@ For a coordinated credential change, the coordinator can temporarily accept the 
 
 Workers register an agent, keep a heartbeat, listen for jobs, and execute supported work locally.
 
-A worker retries temporary registration failures at startup with increasing delays. A server can extend a registration or event reconnect delay up to five minutes with `Retry-After`. Permanent registration errors stop startup and report the error.
+A worker retries temporary registration failures at startup with increasing delays. Reconnect delays also grow when event streams close repeatedly, and reset after a stream stays open for at least 15 seconds. A server can extend a registration or event reconnect delay up to five minutes with `Retry-After`. Permanent registration errors stop startup and report the error.
 
 ```bash
 # Probe worker on the MacBook
@@ -275,7 +275,7 @@ Backup recovery removes abandoned snapshot partials and their SQLite rollback jo
 
 Backup rejects WAL databases with multiple hard links and keeps previous snapshots. SQLite looks up the WAL by pathname, so opening the wrong hard link can omit committed writes.
 
-The backup flushes the verified snapshot before pruning older copies. On macOS and Linux it also flushes the backup directory after publishing the new file.
+Backups build and verify the SQLite snapshot in private temporary storage, then copy and flush it in the destination before pruning older copies. The process holds the destination directory while publishing, so a directory replacement cannot redirect publication or pruning. On macOS and Linux it also flushes the backup directory after publishing the new file.
 
 Load these jobs after rendering them:
 

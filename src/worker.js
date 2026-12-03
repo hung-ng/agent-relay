@@ -14,6 +14,7 @@ const EVENT_IDLE_TIMEOUT_MS = 45_000;
 const MAX_EVENT_BUFFER = 2_097_152;
 const PENDING_BATCH_LIMIT = 200;
 const MAX_PENDING_WORK = PENDING_BATCH_LIMIT * 2;
+const HEARTBEAT_INTERVAL_MS = 15_000;
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 const PROCESS_DRAIN_TIMEOUT_MS = 1_000;
 const FIRST_RECONNECT_DELAY_MS = 1_000;
@@ -60,7 +61,7 @@ export class Worker {
           if (!this.outcomeReconciliationPromise) {
             this.reconcileCachedJobOutcomes().catch(logRecoveryError);
           }
-        }, 15000);
+        }, HEARTBEAT_INTERVAL_MS);
         this.connectionPromise = this.connectEvents({ registered: true });
       })().finally(() => { this.startupPromise = null; });
     }
@@ -243,6 +244,7 @@ export class Worker {
       let response;
       let connectTimer;
       let connectController;
+      let streamOpenedAt;
       let eventRetryAt = 0;
       try {
         if (!registered) await this.register();
@@ -262,13 +264,16 @@ export class Worker {
           }
           throw new Error(`event stream failed: ${response.status}`);
         }
-        this.reconnectDelayMs = FIRST_RECONNECT_DELAY_MS;
+        streamOpenedAt = performance.now();
         this.replayPending().catch((error) => {
           if (!this.stopped) this.logger.error(`agent-relay pending replay failed: ${error.message}`);
         });
         await this.consumeEvents(response.body);
         if (!this.stopped) throw new Error("event stream closed");
       } catch (error) {
+        if (streamOpenedAt !== undefined && performance.now() - streamOpenedAt >= HEARTBEAT_INTERVAL_MS) {
+          this.reconnectDelayMs = FIRST_RECONNECT_DELAY_MS;
+        }
         if (!this.stopped) this.logger.error(`agent-relay connection lost: ${error.message}`);
       } finally {
         if (connectTimer) clearTimeout(connectTimer);

@@ -246,6 +246,7 @@ export class Store {
     const rows = this.db.prepare(`
       SELECT ${AGENT_COLUMNS} FROM agents
       WHERE host_id = ? AND status = 'online' AND last_seen >= ? AND (? IS NULL OR kind = ?)
+        AND relay_addressable_agent_id(id, CAST(id AS BLOB))
       ORDER BY last_seen DESC
     `).all(hostId, staleAgentCutoff(), kind, kind);
     const match = rows.find((row) => supportsCapability(readAgentCapabilities(row.capabilities), capability));
