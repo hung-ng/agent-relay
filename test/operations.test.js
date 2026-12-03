@@ -623,6 +623,130 @@ test("monitor updates health state when its log cannot be written", async (t) =>
   assert.equal(state.error, "relay health check did not report success");
 });
 
+function healthyMonitorOptions(logFile, stateFile) {
+  return {
+    baseUrl: "http://relay", token: "unused", expectedAgentId: "probe@test", logFile, stateFile,
+    fetchImpl: async (url) => new URL(url).pathname === "/v1/agents"
+      ? Response.json({ agents: [{ id: "probe@test", status: "online", capabilities: ["network.probe"] }] })
+      : Response.json({ ok: true, service: "agent-relay" })
+  };
+}
+
+test("monitor preserves the newer result across processes and a backward clock change", { timeout: 5000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-order-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logFile = path.join(root, "monitor.log");
+  const stateFile = path.join(root, "monitor-state.json");
+  const older = spawn(process.execPath, ["--input-type=module", "-e", `
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { runMonitor } from ${JSON.stringify(new URL("../scripts/monitor-relay.mjs", import.meta.url).href)};
+const NativeDate = Date;
+globalThis.Date = class extends NativeDate {
+  constructor(...args) { super(...(args.length ? args : ['2026-10-23T12:00:00.000Z'])); }
+};
+await assert.rejects(runMonitor({
+  baseUrl: 'http://relay', token: 'unused', expectedAgentId: 'probe@test',
+  logFile: process.argv[1], stateFile: process.argv[2], fetchImpl: async (url) => {
+    const route = new URL(url).pathname;
+    if (route === '/healthz') {
+      process.stdout.write('checking');
+      await once(process.stdin, 'data');
+    }
+    if (route === '/v1/agents') return Response.json({ agents: [{ id: 'probe@test', status: 'online', capabilities: ['network.probe'] }] });
+    return Response.json({ ok: route !== '/healthz', service: 'agent-relay' });
+  }
+}), /relay health check did not report success/);
+`, logFile, stateFile], { stdio: ["pipe", "pipe", "pipe"] });
+  const exited = once(older, "exit");
+  let stderr = "";
+  older.stderr.on("data", (data) => { stderr += data; });
+  t.after(async () => {
+    if (older.exitCode === null && older.signalCode === null) older.kill("SIGKILL");
+    await exited;
+  });
+  const [ready] = await Promise.race([
+    once(older.stdout, "data", { signal: AbortSignal.timeout(2000) }),
+    exited.then(([code, signal]) => { throw new Error(`older monitor exited before checking: ${code ?? signal}\n${stderr}`); })
+  ]);
+  assert.equal(ready.toString(), "checking");
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-22T12:00:00.000Z") });
+
+  await runMonitor(healthyMonitorOptions(logFile, stateFile));
+  older.stdin.end("resume");
+  assert.deepEqual(await exited, [0, null], stderr);
+
+  const state = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.equal(state.status, "ok");
+  assert.equal(state.checked_at, "2026-10-22T12:00:00.000Z");
+  assert.equal(state.check_sequence, 2);
+  assert.equal((await stat(path.join(root, ".monitor-state.json.lock.sqlite"))).mode & 0o777, 0o600);
+  const events = (await readFile(logFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(events.map(({ check_sequence, status }) => [check_sequence, status]), [[2, "ok"], [1, "error"]]);
+});
+
+test("monitor appends its result when state sequencing is unavailable", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-state-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logFile = path.join(root, "monitor.log");
+  const blocked = path.join(root, "blocked");
+  await writeFile(blocked, "file in the way");
+
+  await assert.rejects(runMonitor(healthyMonitorOptions(logFile, path.join(blocked, "monitor-state.json"))), { code: "EEXIST" });
+  assert.equal(JSON.parse(await readFile(logFile, "utf8")).status, "ok");
+});
+
+test("monitor rejects a non-file at its generated state lock path", async (t) => {
+  for (const kind of ["symlink", "directory"]) await t.test(kind, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-lock-path-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const logFile = path.join(root, "monitor.log");
+    const stateFile = path.join(root, "monitor-state.json");
+    const lockPath = path.join(root, ".monitor-state.json.lock.sqlite");
+    const existing = path.join(root, "another.sqlite");
+    const other = new DatabaseSync(existing);
+    other.exec("CREATE TABLE sample(value); INSERT INTO sample VALUES (42)");
+    other.close();
+    await chmod(existing, 0o644);
+    const contents = await readFile(existing);
+    if (kind === "symlink") await symlink(existing, lockPath);
+    else await mkdir(lockPath);
+
+    await assert.rejects(runMonitor(healthyMonitorOptions(logFile, stateFile)), /monitor state lock must be a regular file/);
+
+    assert.equal(JSON.parse(await readFile(logFile, "utf8")).status, "ok");
+    assert.deepEqual(await readFile(existing), contents);
+    assert.equal((await stat(existing)).mode & 0o777, 0o644);
+    await assert.rejects(access(stateFile), { code: "ENOENT" });
+  });
+});
+
+test("monitor can retry a held state lock without blocking its release", { timeout: 2000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-lock-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateFile = path.join(root, "monitor-state.json");
+  const holder = new DatabaseSync(path.join(root, ".monitor-state.json.lock.sqlite"));
+  holder.exec("BEGIN EXCLUSIVE");
+  const blocked = Promise.withResolvers();
+  const exec = DatabaseSync.prototype.exec;
+  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    try { return exec.call(this, sql); }
+    catch (error) {
+      if (this !== holder && sql === "BEGIN EXCLUSIVE") blocked.resolve(error);
+      throw error;
+    }
+  });
+
+  const monitoring = runMonitor(healthyMonitorOptions(path.join(root, "monitor.log"), stateFile));
+  try {
+    const conflict = await Promise.race([blocked.promise, monitoring]);
+    assert.equal(conflict.code, "ERR_SQLITE_ERROR");
+  } finally { holder.close(); }
+
+  assert.equal((await monitoring).ok, true);
+  assert.equal(JSON.parse(await readFile(stateFile, "utf8")).check_sequence, 1);
+});
+
 test("monitor aborts remaining requests after a failed check", async (t) => {
   for (const [route, status, body, expected] of [
     ["/healthz", 503, { error: "unavailable" }, /unavailable/],

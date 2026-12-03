@@ -142,6 +142,40 @@ test("pending replay filters unroutable legacy requests only when requested", as
   assert.equal(value.messages.find(({ id }) => id === "legacy").status, "queued");
 });
 
+test("pending job state is opt-in for ID-only reads", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 23) });
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  t.after(() => app.close());
+  const headers = { "x-agent-id": "worker" };
+  await jsonRequest(app, "POST", "/v1/agents/register", {
+    id: "worker", host_id: "mini", kind: "probe", capabilities: ["network.probe"]
+  });
+  await jsonRequest(app, "POST", "/v1/messages", { id: "msg", sender: "operator", recipient: "worker" });
+  for (const id of ["queued-job", "running-job"]) {
+    await jsonRequest(app, "POST", "/v1/jobs", {
+      id, kind: "network.probe", requested_by: "operator", target_agent: "worker", payload: { checks: [] }
+    });
+    t.mock.timers.tick(1);
+  }
+  const claim = await jsonRequest(app, "POST", "/v1/jobs/running-job/claim", {
+    agent_id: "worker", claim_token_version: 1
+  }, headers);
+  assert.equal(claim.response.status, 200);
+
+  const route = "/v1/pending?agent_id=worker";
+  const ids = await jsonRequest(app, "GET", `${route}&ids_only=1`, undefined, headers);
+  const state = await jsonRequest(app, "GET", `${route}&ids_only=1&include_job_state=1`, undefined, headers);
+  const full = await jsonRequest(app, "GET", `${route}&include_job_state=1`, undefined, headers);
+  assert.deepEqual(ids.value.messages, [{ id: "msg" }]);
+  assert.deepEqual(state.value.messages, ids.value.messages);
+  assert.deepEqual(ids.value.jobs, [{ id: "queued-job" }, { id: "running-job" }]);
+  assert.deepEqual(state.value.jobs, [
+    { id: "queued-job", status: "queued", attempts: 0 },
+    { id: "running-job", status: "running", attempts: 1 }
+  ]);
+  assert.deepEqual(full.value.jobs.find(({ id }) => id === "running-job"), claim.value.job);
+});
+
 test("coordinator accepts both rotation credentials and rejects the previous one after revocation", async (t) => {
   const overlapping = createServer({ dbPath: ":memory:", token: "new-token", previousToken: "old-token" });
   const revoked = createServer({ dbPath: ":memory:", token: "new-token", previousToken: "" });

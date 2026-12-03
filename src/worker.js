@@ -247,7 +247,9 @@ export class Worker {
 
   async readPending() {
     const replyableOnly = this.repliesToMessages ? "&replyable_only=1" : "";
-    const pending = await this.request(`/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=200&ids_only=1&supported_jobs_only=1${replyableOnly}`);
+    const pending = await this.request(
+      `/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=200&ids_only=1&include_job_state=1&supported_jobs_only=1${replyableOnly}`
+    );
     for (const message of pending.messages ?? []) this.enqueueWork("message", message);
     for (const job of pending.jobs ?? []) this.enqueueWork("job", job);
   }
@@ -260,13 +262,7 @@ export class Worker {
     if (!data || typeof data !== "object") return;
     if ((event === "job.created" || event === "job.queued") && data.target_agent === this.agentId) {
       const active = this.jobControllers.get(data.id);
-      if (active && data.status === "queued") {
-        if (active.attempts === Infinity && Number.isSafeInteger(data.attempts)) {
-          active.lastQueuedAttempt = Math.max(active.lastQueuedAttempt, data.attempts);
-        } else if (data.attempts >= active.attempts) {
-          active.controller.abort();
-        }
-      }
+      if (active && data.status === "queued" && data.attempts >= active.attempts) active.controller.abort();
       const outcome = this.jobOutcomes.get(data.id);
       if (outcome && data.status === "queued" && data.attempts >= outcome.attempts) this.jobOutcomes.delete(data.id);
       this.enqueueWork("job", data);
@@ -286,6 +282,9 @@ export class Worker {
     if (type === "job" && this.activeJobs.has(id)) {
       const active = this.jobControllers.get(id);
       if (!active?.controller.signal.aborted) {
+        if (active?.attempts === Infinity && item.status === "queued" && Number.isSafeInteger(item.attempts)) {
+          active.lastQueuedAttempt = Math.max(active.lastQueuedAttempt, item.attempts);
+        }
         if (active?.deliveringOutcome && !cachedOutcome) active.hasPendingHint = true;
         return;
       }
@@ -441,7 +440,9 @@ export class Worker {
           this.jobOutcomes.delete(job.id);
           return;
         }
-        replayClaim = error.status === undefined && active.lastQueuedAttempt > 0;
+        const responseMayBeLost = error.status === undefined || error.status === 502 || error.status === 504;
+        // Attempt zero may have been observed before the claim reached the relay.
+        replayClaim = responseMayBeLost && active.lastQueuedAttempt > 0;
         throw error;
       }
       if (!claimed.job) return;

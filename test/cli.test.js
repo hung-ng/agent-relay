@@ -220,6 +220,41 @@ test("task wait stops at its deadline when Retry-After runs longer", async (t) =
   assert.equal(process.exitCode, 3);
 });
 
+test("task wait honors Retry-After after an error body times out", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const output = t.mock.method(console, "log", () => {});
+  const completed = { id: "job", status: "completed" };
+  const attempts = [];
+  t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+    attempts.push(Date.now() - now);
+    if (attempts.length > 1) return Response.json({ job: completed });
+    return {
+      ok: false,
+      status: 503,
+      headers: new Headers({ "Retry-After": "60" }),
+      json: () => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+    };
+  });
+
+  const waiting = main(["task", "wait", "--server", "http://relay", "--job-id", "job", "--wait-ms", "90000"]);
+  await flushTimers();
+  t.mock.timers.tick(30_000);
+  await flushTimers();
+  t.mock.timers.tick(29_999);
+  await flushTimers();
+  const beforeRetry = attempts.slice();
+  t.mock.timers.tick(1);
+  await waiting;
+
+  assert.deepEqual(beforeRetry, [0]);
+  assert.deepEqual(attempts, [0, 60_000]);
+  assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), completed);
+  assert.equal(process.exitCode, previousExitCode);
+});
+
 test("task wait prints the last status when transient failures outlast the deadline", async (t) => {
   const previousExitCode = process.exitCode;
   t.after(() => { process.exitCode = previousExitCode; });

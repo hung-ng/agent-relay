@@ -325,7 +325,9 @@ export class Store {
     return rows.map((row) => this.#message(row));
   }
 
-  getPendingWork(agentId, limit = 50, { idsOnly = false, replyableOnly = false, supportedJobsOnly = false } = {}) {
+  getPendingWork(agentId, limit = 50, {
+    idsOnly = false, includeJobState = false, replyableOnly = false, supportedJobsOnly = false
+  } = {}) {
     validateAgentId(agentId);
     const boundedLimit = normalizeLimit(limit);
     const columns = idsOnly ? "id" : "*";
@@ -349,14 +351,15 @@ export class Store {
     ` : "";
     const jobParameters = { agentId, limit: boundedLimit };
     if (agent) Object.assign(jobParameters, { capabilities: agent.capabilities, agentKind: agent.kind });
+    const jobColumns = idsOnly && includeJobState ? "id, status, attempts" : columns;
     const jobs = this.db.prepare(`
-      SELECT ${columns} FROM jobs
+      SELECT ${jobColumns} FROM jobs
       WHERE target_agent = :agentId AND status IN ('queued', 'running')
         AND ${ADDRESSABLE_JOB_ID}
         ${jobSupportFilter}
       ORDER BY created_at ASC
       LIMIT :limit
-    `).all(jobParameters).map((row) => idsOnly ? { id: row.id } : this.#job(row));
+    `).all(jobParameters).map((row) => idsOnly ? { ...row } : this.#job(row));
     return { messages, jobs };
   }
 

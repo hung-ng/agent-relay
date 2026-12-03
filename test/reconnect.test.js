@@ -774,6 +774,64 @@ test("queued events received during a claim preserve the current attempt", async
   });
 });
 
+test("pending replay replaces a requeued claim without a live event", async (t) => {
+  const cases = [
+    { name: "late response", requeue: true },
+    { name: "HTTP 502 from the proxy", requeue: true, proxyStatus: 502 },
+    { name: "HTTP 504 from the proxy", requeue: true, proxyStatus: 504 },
+    { name: "queued before the first claim reaches the relay", requeue: false }
+  ];
+  for (const { name, requeue, proxyStatus } of cases) await t.test(name, async (t) => {
+    const start = Date.UTC(2026, 9, 23);
+    t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+      logger: { log() {}, error() {} }
+    });
+    const releaseClaim = Promise.withResolvers();
+    t.after(async () => { releaseClaim.resolve(); await worker.stop(); app.close(); });
+    const route = "/v1/jobs/claim-race";
+    const claimRoute = `${route}/claim`;
+    let claims = 0;
+    mockTransport(t, app, (path) => path === claimRoute && claims === 1 && requeue ? 20_000 : 0);
+    const relayFetch = globalThis.fetch;
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      if (new URL(url).pathname !== claimRoute || ++claims !== 1) return relayFetch(url, options);
+      if (!requeue) await releaseClaim.promise;
+      const response = await relayFetch(url, options);
+      return proxyStatus ? new Response(null, { status: proxyStatus }) : response;
+    });
+    const executions = [];
+    worker.runAgentTask = async ({ prompt }) => {
+      const { attempts, status } = app.store.getJob("claim-race");
+      executions.push({ attempts, status });
+      return { stdout: prompt };
+    };
+
+    await advanceTime(t, 5_000);
+    await worker.register();
+    await jsonRequest(app, "POST", "/v1/jobs", {
+      id: "claim-race", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: "work" }
+    });
+    await worker.replayPending();
+    await nextTurn();
+    if (requeue) {
+      assert.equal((await jsonRequest(app, "GET", route)).job.attempts, 1);
+      app.store.db.prepare("UPDATE agents SET last_seen = ? WHERE id = ?").run(new Date(start - 35_001).toISOString(), "worker");
+      await advanceTime(t, 10_000);
+    }
+    assert.equal((await jsonRequest(app, "GET", route)).job.status, "queued");
+    await worker.heartbeat();
+    releaseClaim.resolve();
+    await advanceTime(t, 10_000);
+    await worker.drainPromise;
+
+    assert.deepEqual(executions, [{ attempts: requeue ? 2 : 1, status: "running" }]);
+    assert.equal((await jsonRequest(app, "GET", route)).job.status, "completed");
+  });
+});
+
 test("pending work replays a requeued job while its old result is being retried", async (t) => {
   for (const scenario of ["reconciliation discards the old result", "the relay rejects the queued resend", "the resend is already in flight"]) {
     await t.test(scenario, async (t) => {

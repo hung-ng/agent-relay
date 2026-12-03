@@ -68,7 +68,9 @@ test("requestJson preserves delay seconds and HTTP dates on HTTP errors", async 
     ["Thu Jan  1 00:00:03 2026", 3000],
     ["Saturday, 01-Jan-50 00:00:00 GMT", Date.UTC(2050, 0, 1) - now],
     ["Friday, 01-Jan-77 00:00:00 GMT", 0],
-    ["Thu, 31 Dec 2026 23:59:60 GMT", Date.UTC(2027, 0, 1) - now]
+    ["Thu, 31 Dec 2026 23:59:60 GMT", Date.UTC(2027, 0, 1) - now],
+    ["Tue, 31 Feb 2026 00:00:03 GMT", undefined],
+    ["2026/03/04 00:00:03", undefined]
   ]) {
     await assert.rejects(requestJson("http://relay/v1/jobs/job", {
       fetchImpl: async () => Response.json({ error: "try again" }, { status: 503, headers: { "Retry-After": header } })
@@ -79,4 +81,35 @@ test("requestJson preserves delay seconds and HTTP dates on HTTP errors", async 
       return true;
     });
   }
+});
+
+test("requestJson retains the remaining retry delay while reading an HTTP error body", async (t) => {
+  for (const stalled of [false, true]) await t.test(stalled ? "body times out" : "slow error body", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 0, 1) });
+    const reading = Promise.withResolvers();
+    const body = Promise.withResolvers();
+    const pending = assert.rejects(requestJson("http://relay/v1/jobs/job", {
+      timeoutMs: 500,
+      fetchImpl: async (_url, { signal }) => ({
+        ok: false,
+        status: 503,
+        headers: new Headers({ "Retry-After": "2" }),
+        json() {
+          signal.addEventListener("abort", () => body.reject(signal.reason), { once: true });
+          reading.resolve();
+          return body.promise;
+        }
+      })
+    }), (error) => {
+      assert.equal(error.status, 503);
+      assert.equal(error.retryAfterMs, stalled ? 1500 : 1750);
+      assert.equal(error.code, stalled ? "ETIMEDOUT" : undefined);
+      return true;
+    });
+
+    await reading.promise;
+    t.mock.timers.tick(stalled ? 500 : 250);
+    if (!stalled) body.resolve({ error: "unavailable" });
+    await pending;
+  });
 });

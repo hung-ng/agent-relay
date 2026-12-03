@@ -298,7 +298,7 @@ test("heartbeat restores registration and drains work beyond a pending batch", {
   assert.deepEqual(errors, []);
 });
 
-test("worker replay lists IDs and fetches full records before execution", { timeout: 10_000 }, async (t) => {
+test("worker replay lists compact records and fetches full records before execution", { timeout: 10_000 }, async (t) => {
   const { app, worker, request, errors } = await startRelay(t);
   const largeText = "x".repeat(800_000);
   const messageBody = `message ${largeText}`;
@@ -333,7 +333,10 @@ test("worker replay lists IDs and fetches full records before execution", { time
   await worker.replayPending();
   await worker.drainPromise;
 
-  assert.deepEqual(replayResponse, { messages: [{ id: message.id }], jobs: [{ id: job.id }] });
+  assert.deepEqual(replayResponse, {
+    messages: [{ id: message.id }],
+    jobs: [{ id: job.id, status: "running", attempts: 1 }]
+  });
   assert.deepEqual(executed, [message.id, job.id]);
   assert.equal(app.store.getMessage(message.id).status, "acknowledged");
   assert.equal(app.store.getJob(job.id).status, "completed");

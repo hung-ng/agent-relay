@@ -96,6 +96,7 @@ export async function requestJson(
     ? new AbortController()
     : null;
   let timedOut = false;
+  let failedResponse;
   const timer = timeoutController
     ? setTimeout(() => {
       timedOut = true;
@@ -117,6 +118,12 @@ export async function requestJson(
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: requestSignal
     });
+    if (!response.ok) {
+      failedResponse = {
+        status: response.status,
+        retryAt: retryAfterTime(response.headers?.get?.("Retry-After"))
+      };
+    }
     let value;
     try {
       value = await response.json();
@@ -125,19 +132,16 @@ export async function requestJson(
       if (response.ok) throw Object.assign(new Error("response is not valid JSON", { cause: error }), { code: "EINVALIDJSON" });
       value = {};
     }
-    if (!response.ok) {
+    if (failedResponse) {
       const error = new Error(value?.error ?? `request failed: ${response.status}`);
-      error.status = response.status;
-      const retryAfterMs = retryAfterDelayMs(response.headers?.get("Retry-After"));
-      if (retryAfterMs !== undefined) error.retryAfterMs = retryAfterMs;
-      throw error;
+      throw attachHttpFailure(error, failedResponse);
     }
     return value;
   } catch (error) {
     if (timedOut) {
       const timeoutError = new Error(`request timed out after ${normalizedTimeoutMs}ms`);
       timeoutError.code = "ETIMEDOUT";
-      throw timeoutError;
+      throw attachHttpFailure(timeoutError, failedResponse);
     }
     throw error;
   } finally {
@@ -145,28 +149,44 @@ export async function requestJson(
   }
 }
 
-function retryAfterDelayMs(header) {
-  let value = header?.trim();
+function attachHttpFailure(error, failure) {
+  if (!failure) return error;
+  error.status = failure.status;
+  if (failure.retryAt !== undefined) error.retryAfterMs = Math.max(0, failure.retryAt - Date.now());
+  return error;
+}
+
+const MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+
+function retryAfterTime(header) {
+  const value = header?.trim();
   if (!value) return undefined;
-  if (/^\d+$/.test(value)) return Number(value) * 1000;
-  if (!/\b\d{2}:\d{2}:\d{2}\b/.test(value)) return undefined;
-
   const now = Date.now();
-  const obsoleteYear = /-(\d{2})(?= \d{2}:\d{2}:\d{2} GMT$)/.exec(value);
-  let latest;
-  if (obsoleteYear) {
-    // RFC 850 dates use the most recent year that is no more than 50 years ahead.
-    latest = new Date(now);
-    latest.setUTCFullYear(latest.getUTCFullYear() + 50);
-    const century = Math.floor(latest.getUTCFullYear() / 100) * 100;
-    value = value.replace(obsoleteYear[0], `-${century + Number(obsoleteYear[1])}`);
-  }
+  if (/^\d+$/.test(value)) return now + Number(value) * 1000;
 
-  const leapSecond = /(\d{2}:\d{2}):60\b/;
-  const extraMs = leapSecond.test(value) ? 1000 : 0;
-  if (extraMs) value = value.replace(leapSecond, "$1:59");
-  const date = new Date(value.endsWith(" GMT") ? value : `${value} GMT`);
-  if (latest && date > latest) date.setUTCFullYear(date.getUTCFullYear() - 100);
-  const delayMs = date.getTime() + extraMs - now;
-  return Number.isFinite(delayMs) ? Math.max(0, delayMs) : undefined;
+  const match = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?<day>\d{2}) (?<month>[A-Z][a-z]{2}) (?<year>\d{4}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/.exec(value)
+    ?? /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (?<day>\d{2})-(?<month>[A-Z][a-z]{2})-(?<year>\d{2}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/.exec(value)
+    ?? /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?<month>[A-Z][a-z]{2}) (?<day>\d{2}| \d) (?<time>\d{2}:\d{2}:\d{2}) (?<year>\d{4})$/.exec(value);
+  if (!match) return undefined;
+
+  const { day, month, year, time } = match.groups;
+  const [hour, minute, second] = time.split(":").map(Number);
+  const monthIndex = MONTHS.indexOf(month);
+  const monthDay = Number(day);
+  if (monthIndex < 0 || monthDay < 1 || hour > 23 || minute > 59 || second > 60) return undefined;
+
+  const date = new Date(0);
+  date.setUTCHours(hour, minute, Math.min(second, 59), 0);
+  if (year.length === 2) {
+    // RFC 850 dates use a rolling window that extends 50 years ahead.
+    const latest = new Date(now);
+    latest.setUTCFullYear(latest.getUTCFullYear() + 50);
+    const fullYear = Math.floor(latest.getUTCFullYear() / 100) * 100 + Number(year);
+    date.setUTCFullYear(fullYear, monthIndex, monthDay);
+    if (date > latest) date.setUTCFullYear(fullYear - 100, monthIndex, monthDay);
+  } else {
+    date.setUTCFullYear(Number(year), monthIndex, monthDay);
+  }
+  if (date.getUTCMonth() !== monthIndex || date.getUTCDate() !== monthDay) return undefined;
+  return date.getTime() + (second === 60 ? 1000 : 0);
 }
