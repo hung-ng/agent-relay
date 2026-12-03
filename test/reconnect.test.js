@@ -243,6 +243,36 @@ test("pending timeouts preserve a healthy event stream and retry missed work", a
   assert.equal(requests.filter(({ path }) => path === "/v1/events").length, 1);
 });
 
+test("failed job status reads still replay cached replies and pending work", async (t) => {
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+  t.after(() => worker.stop());
+  const controller = new AbortController();
+  const outcome = { claimToken: "cached-claim", attempts: 1 };
+  worker.jobControllers.set("running", { controller, claimToken: "active-claim", attempts: 1 });
+  worker.jobOutcomes.set("cached-job", outcome);
+  worker.messageReplies.set("cached-message", { id: "reply:cached-message" });
+
+  const checkedJobs = [];
+  const replayed = [];
+  worker.request = async (route) => {
+    if (route.startsWith("/v1/pending?")) return { jobs: [{ id: "missed-job" }] };
+    checkedJobs.push(route);
+    throw Object.assign(new Error("job status unavailable"), { status: 503 });
+  };
+  worker.handleMessage = async ({ id }) => { replayed.push(id); };
+  worker.handleJob = async ({ id }) => { replayed.push(id); };
+
+  const reconciliation = worker.reconcileWork();
+  assert.equal(worker.reconcileWork(), reconciliation);
+  await assert.rejects(reconciliation, /job status unavailable/);
+  await worker.drainPromise;
+
+  assert.deepEqual(replayed, ["cached-message", "missed-job"]);
+  assert.deepEqual(checkedJobs, ["/v1/jobs/running", "/v1/jobs/cached-job"]);
+  assert.equal(controller.signal.aborted, false);
+  assert.equal(worker.jobOutcomes.get("cached-job"), outcome);
+});
+
 test("scheduled heartbeat POSTs time out before the next interval when responses are slow", async (t) => {
   const start = Date.UTC(2026, 9, 23);
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });

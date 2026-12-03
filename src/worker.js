@@ -97,6 +97,7 @@ export class Worker {
   }
 
   async reconcile() {
+    const errors = [];
     for (const [id, active] of this.jobControllers) {
       if (active.attempts === Infinity) continue;
       try {
@@ -104,7 +105,8 @@ export class Worker {
         if (job.status !== "running" || job.claim_token !== active.claimToken || job.attempts !== active.attempts) active.controller.abort();
       } catch (error) {
         if (error.status === 404) active.controller.abort();
-        else throw error;
+        else if (this.stopped) throw error;
+        else errors.push(error);
       }
     }
     for (const [id, outcome] of this.jobOutcomes) {
@@ -114,12 +116,18 @@ export class Worker {
       } catch (error) {
         if (error.status === 404) {
           if (this.jobOutcomes.get(id) === outcome) this.jobOutcomes.delete(id);
-        }
-        else throw error;
+        } else if (this.stopped) throw error;
+        else errors.push(error);
       }
     }
     for (const id of this.messageReplies.keys()) this.enqueueWork("message", { id });
-    await this.replayPending();
+    try {
+      await this.replayPending();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, errors.map((error) => error.message).join("\n"));
   }
 
   async connectEvents() {

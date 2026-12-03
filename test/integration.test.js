@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { request as httpRequest } from "node:http";
+import { createConnection } from "node:net";
+import { MAX_JSON_BYTES } from "../src/body.js";
 import { createServer } from "../src/server.js";
 import { Worker, runProcess } from "../src/worker.js";
 import { requestJson } from "../src/http.js";
@@ -135,6 +137,33 @@ test("HTTP and MCP reject invalid UTF-8 before persisting messages", { timeout: 
     method: "POST", body: { sender: "operator", recipient: "worker", payload: { body } }
   });
   assert.equal(message.payload.body, body);
+});
+
+test("HTTP and MCP close oversized uploads after replying with 413", { timeout: 10_000 }, async (t) => {
+  const { app, serverUrl, request } = await startRelay(t, { worker: false });
+  const partialChunk = Buffer.alloc(MAX_JSON_BYTES + 1, 0x20);
+  const chunkLength = (partialChunk.length + 1).toString(16);
+  for (const [route, errorBody] of [
+    ["/v1/messages", '"error":"request body exceeds 1048576 bytes"'],
+    ["/mcp", '"error":{"code":-32700,"message":"request body exceeds 1048576 bytes"}']
+  ]) await t.test(route, async (t) => {
+    const socket = createConnection(Number(new URL(serverUrl).port), "127.0.0.1");
+    t.after(() => socket.destroy());
+    socket.setTimeout(2000, () => socket.destroy(new Error("server left the oversized upload open")));
+    const response = await new Promise((resolve, reject) => {
+      const chunks = [];
+      socket.on("data", (chunk) => chunks.push(chunk));
+      socket.once("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      socket.once("error", reject);
+      socket.write(`POST ${route} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer integration-token\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n${chunkLength}\r\n`);
+      socket.write(partialChunk);
+    });
+    assert.match(response, /^HTTP\/1\.1 413 /);
+    assert.match(response, /^Connection: close\r?$/im);
+    assert.ok(response.includes(errorBody));
+  });
+  assert.equal(app.store.db.prepare("SELECT count(*) AS count FROM messages").get().count, 0);
+  assert.equal((await request("/readyz")).ok, true);
 });
 
 test("old workers keep executing while the operator uses the new rotation credential", { timeout: 10_000 }, async (t) => {

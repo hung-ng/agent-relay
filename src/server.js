@@ -196,7 +196,8 @@ export function createServer({
       const status = error instanceof URIError ? 400
         : Number.isInteger(error.status) && error.status >= 400 && error.status < 500 ? error.status : 500;
       if (status === 500) console.error(error);
-      return sendJson(response, status, { error: status === 500 ? "internal server error" : error.message });
+      const headers = error.closeConnection ? { connection: "close" } : {};
+      return sendJson(response, status, { error: status === 500 ? "internal server error" : error.message }, headers);
     }
   });
 

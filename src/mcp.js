@@ -149,7 +149,8 @@ export function createMcpHandler({ store, publish }) {
     try {
       body = await readJsonBody(request);
     } catch (error) {
-      return sendJson(response, error.status ?? 400, jsonRpcError(null, -32700, error.message));
+      const headers = error.closeConnection ? { connection: "close" } : {};
+      return sendJson(response, error.status ?? 400, jsonRpcError(null, -32700, error.message), headers);
     }
     if (body.jsonrpc !== "2.0" || typeof body.method !== "string") {
       return sendJson(response, 400, jsonRpcError(body.id ?? null, -32600, "invalid JSON-RPC request"));
@@ -322,9 +323,9 @@ async function waitForMessage(store, agentId, timeoutMs = 10000, signal) {
   return null;
 }
 
-function sendJson(response, status, payload) {
+function sendJson(response, status, payload, extraHeaders = {}) {
   if (response.writableEnded || response.destroyed) return;
-  response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  response.writeHead(status, { "content-type": "application/json; charset=utf-8", ...extraHeaders });
   response.end(JSON.stringify(payload));
 }
 

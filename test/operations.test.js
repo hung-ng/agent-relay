@@ -258,6 +258,20 @@ test("monitor checks relay health and the expected online capability", async () 
   assert.equal(result.agent.id, "probe@test");
 });
 
+test("monitor rejects a string in place of a capability list", async () => {
+  const responses = {
+    "/healthz": { ok: true, service: "agent-relay" },
+    "/readyz": { ok: true, service: "agent-relay" },
+    "/v1/agents": { agents: [{ id: "probe@test", status: "online", capabilities: "network.probe.extra" }] }
+  };
+  await assert.rejects(checkRelay({
+    baseUrl: "http://relay",
+    expectedAgentId: "probe@test",
+    expectedCapability: "network.probe",
+    fetchImpl: async (url) => Response.json(responses[new URL(url).pathname])
+  }), /agent is missing capability network\.probe/);
+});
+
 test("monitor rejects a false health result even when the worker is online", async () => {
   for (const route of ["/healthz", "/readyz"]) {
     await assert.rejects(checkRelay({

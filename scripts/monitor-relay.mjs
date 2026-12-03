@@ -28,7 +28,7 @@ export async function checkRelay({
   const agent = agents.agents.find((candidate) => candidate?.id === expectedAgentId);
   if (!agent) throw new Error(`expected agent is missing: ${expectedAgentId}`);
   if (agent.status !== "online") throw new Error(`expected agent is ${agent.status}: ${expectedAgentId}`);
-  if (expectedCapability && !agent.capabilities?.includes(expectedCapability)) {
+  if (expectedCapability && (!Array.isArray(agent.capabilities) || !agent.capabilities.includes(expectedCapability))) {
     throw new Error(`agent is missing capability ${expectedCapability}: ${expectedAgentId}`);
   }
   return { ok: true, health, readiness, agent };

@@ -15,7 +15,7 @@ function requestFor(method, url, body, headers = {}) {
 }
 
 function responseFor(resolve) {
-  return {
+  return Object.assign(new EventEmitter(), {
     headers: {},
     setHeader(name, value) { this.headers[name] = value; },
     writeHead(status, headers = {}) {
@@ -26,7 +26,7 @@ function responseFor(resolve) {
       this.body = body;
       resolve(this);
     }
-  };
+  });
 }
 
 async function jsonRequest(app, method, url, body, headers) {

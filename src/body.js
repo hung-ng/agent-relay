@@ -11,7 +11,9 @@ export async function readJsonBody(request, { maxBytes = MAX_JSON_BYTES } = {}) 
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > maxBytes) throw bodyError(`request body exceeds ${maxBytes} bytes`, 413);
+    if (size > maxBytes) {
+      throw bodyError(`request body exceeds ${maxBytes} bytes`, 413, { closeConnection: true });
+    }
     chunks.push(chunk);
   }
   let text;
@@ -45,8 +47,6 @@ export async function readJsonBody(request, { maxBytes = MAX_JSON_BYTES } = {}) 
   return value;
 }
 
-function bodyError(message, status) {
-  const error = new Error(message);
-  error.status = status;
-  return error;
+function bodyError(message, status, options) {
+  return Object.assign(new Error(message), { status }, options);
 }
