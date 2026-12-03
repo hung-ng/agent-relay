@@ -764,6 +764,42 @@ test("monitor updates health state when its log cannot be written", async (t) =>
   assert.equal(state.error, "relay health check did not report success");
 });
 
+test("monitor exits after refreshing state when its log pipe has no reader", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-log-pipe-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logPipe = path.join(root, "collector.pipe");
+  const logFile = path.join(root, "monitor.log");
+  const stateFile = path.join(root, "monitor-state.json");
+  const fifo = spawnSync("mkfifo", [logPipe], { encoding: "utf8", timeout: 5000 });
+  assert.ifError(fifo.error);
+  assert.equal(fifo.status, 0, fifo.stderr);
+  await symlink(logPipe, logFile);
+
+  const preload = `
+globalThis.fetch = async (url) => new URL(url).pathname === "/v1/agents"
+  ? Response.json({ agents: [{ id: "probe@test", status: "online", capabilities: ["network.probe"] }] })
+  : Response.json({ ok: true, service: "agent-relay" });
+`;
+  const script = fileURLToPath(new URL("../scripts/monitor-relay.mjs", import.meta.url));
+  const child = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script], {
+    encoding: "utf8", timeout: 3000,
+    env: {
+      ...process.env,
+      AGENT_RELAY_TOKEN: "unused",
+      AGENT_RELAY_MONITOR_URL: "http://relay",
+      AGENT_RELAY_MONITOR_AGENT_ID: "probe@test",
+      AGENT_RELAY_MONITOR_CAPABILITY: "network.probe",
+      AGENT_RELAY_MONITOR_LOG: logFile,
+      AGENT_RELAY_MONITOR_STATE: stateFile
+    }
+  });
+  const state = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.equal(state.status, "ok");
+  assert.ifError(child.error);
+  assert.equal(child.status, 1, child.stderr);
+  assert.match(child.stderr, /relay monitor failed: ENXIO/);
+});
+
 function healthyMonitorOptions(logFile, stateFile) {
   return {
     baseUrl: "http://relay", token: "unused", expectedAgentId: "probe@test", logFile, stateFile,

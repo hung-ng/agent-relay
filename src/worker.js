@@ -484,11 +484,16 @@ export class Worker {
       }
       let claimed;
       try {
-        claimed = await this.request(`/v1/jobs/${encodeURIComponent(job.id)}/claim`, {
+        const response = await this.request(`/v1/jobs/${encodeURIComponent(job.id)}/claim`, {
           method: "POST",
           body: { agent_id: this.agentId, claim_token_version: 1 },
           signal
         });
+        claimed = response?.job;
+        if (claimed?.id !== job.id || claimed.status !== "running" || claimed.claimed_by !== this.agentId
+            || !Number.isSafeInteger(claimed.attempts) || claimed.attempts < 1) {
+          throw new Error("relay did not confirm the job claim");
+        }
       } catch (error) {
         if ([404, 409].includes(error.status)) {
           this.jobOutcomes.delete(job.id);
@@ -499,8 +504,7 @@ export class Worker {
         replayClaim = responseMayBeLost && active.lastQueuedAttempt > 0;
         throw error;
       }
-      if (!claimed.job) return;
-      job = claimed.job;
+      job = claimed;
       active.claimToken = job.claim_token;
       active.attempts = job.attempts;
       active.hasPendingHint = false;
@@ -553,7 +557,18 @@ export class Worker {
         this.jobOutcomes.set(id, outcome);
         response = await this.request(`${route}/fail`, { method: "POST", body: outcome.body, signal });
       }
-      active.replayAfterDelivery = response?.job?.status === "queued";
+      const receipt = response?.job;
+      const status = receipt?.status;
+      const token = receipt?.claim_token ?? null;
+      const matchingClaim = token === (outcome.claimToken ?? null);
+      const finishedWithResult = status === "completed" || status === "failed";
+      const confirmed = (finishedWithResult && matchingClaim)
+        || (status === "queued" && token === null)
+        || (status === "cancelled" && (token === null || matchingClaim));
+      if (!confirmed || receipt.id !== id || receipt.attempts !== outcome.attempts) {
+        throw new Error("relay did not confirm the job outcome");
+      }
+      active.replayAfterDelivery = status === "queued";
     } catch (error) {
       if (signal.aborted || error.status !== 409 || !active.hasPendingHint) throw error;
       active.replayAfterDelivery = true;

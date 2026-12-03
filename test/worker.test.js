@@ -247,7 +247,8 @@ test("an unconfirmed reply receipt leaves the request and cached reply pending",
 test("the event reader handles cancellation while a job is still running", async (t) => {
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex" });
   t.after(() => worker.stop());
-  const claim = { id: "slow", target_agent: "worker", kind: "agent.task", payload: { prompt: "wait" }, claim_token: "attempt-1" };
+  const claim = { id: "slow", target_agent: "worker", kind: "agent.task", payload: { prompt: "wait" },
+    status: "running", claimed_by: "worker", attempts: 1, claim_token: "attempt-1" };
   const requests = [];
   let started;
   const running = new Promise((resolve) => { started = resolve; });
@@ -305,7 +306,9 @@ test("workers execute the claimed payload and attach its token to results", asyn
   const calls = [];
   worker.request = async (path, options) => {
     calls.push({ path, options });
-    return { job: { id: "job", kind: "agent.task", payload: { prompt: "stored" }, claim_token: "claim" } };
+    const status = path.endsWith("/claim") ? "running" : "completed";
+    return { job: { id: "job", kind: "agent.task", payload: { prompt: "stored" }, claim_token: "claim",
+      claimed_by: "worker", status, attempts: 1 } };
   };
   worker.runAgentTask = async (payload) => ({ stdout: payload.prompt });
   await worker.handleJob({ id: "job", kind: "agent.task", payload: { prompt: "event" } });
@@ -317,7 +320,8 @@ test("a result delivery error is not reported as an execution failure", async ()
   const calls = [];
   worker.request = async (path) => {
     calls.push(path);
-    if (path.endsWith("/claim")) return { job: { id: "job", kind: "agent.task", payload: { prompt: "stored" } } };
+    if (path.endsWith("/claim")) return { job: { id: "job", kind: "agent.task", payload: { prompt: "stored" },
+      status: "running", claimed_by: "worker", attempts: 1 } };
     throw new Error("connection lost while posting result");
   };
   worker.runAgentTask = async () => ({ stdout: "success" });
@@ -330,9 +334,10 @@ test("a lost result is resent without executing the same attempt again", async (
   let executions = 0;
   let deliveries = 0;
   worker.request = async (route) => {
-    if (route.endsWith("/claim")) return { job: { id: "job", kind: "agent.task", attempts: 1, claim_token: "claim", payload: { prompt: "do work" } } };
+    if (route.endsWith("/claim")) return { job: { id: "job", kind: "agent.task", payload: { prompt: "do work" },
+      status: "running", claimed_by: "worker", attempts: 1, claim_token: "claim" } };
     if (deliveries++ === 0) throw new Error("connection lost");
-    return {};
+    return { job: { id: "job", status: "completed", attempts: 1, claim_token: "claim" } };
   };
   worker.runAgentTask = async () => ({ stdout: String(++executions) });
   await assert.rejects(worker.handleJob({ id: "job" }), /connection lost/);
@@ -351,14 +356,15 @@ test("a delayed heartbeat cannot discard a newer cached outcome", async () => {
   const slowRead = new Promise((resolve) => { releaseRead = resolve; });
   let executions = 0;
   let posts = 0;
-  const current = { id: "job", kind: "agent.task", status: "running", attempts: 2, claim_token: "new", payload: { prompt: "work" } };
+  const current = { id: "job", kind: "agent.task", status: "running", claimed_by: "worker",
+    attempts: 2, claim_token: "new", payload: { prompt: "work" } };
   worker.request = async (route) => {
     if (route.endsWith("/heartbeat")) return {};
     if (route === "/v1/jobs/job") { startedRead(); return slowRead; }
     if (route.endsWith("/claim")) return { job: current };
     if (route.endsWith("/complete")) {
       if (++posts === 1) throw new Error("upload lost");
-      return {};
+      return { job: { ...current, status: "completed" } };
     }
     return {};
   };
@@ -377,7 +383,8 @@ test("cancellation during a claim prevents the task from starting", async () => 
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
   worker.request = async () => {
     worker.handleEvent({ event: "job.cancelled", data: { id: "job" } });
-    return { job: { id: "job", kind: "agent.task", claim_token: "claim", payload: { prompt: "cancelled" } } };
+    return { job: { id: "job", kind: "agent.task", payload: { prompt: "cancelled" },
+      status: "running", claimed_by: "worker", attempts: 1, claim_token: "claim" } };
   };
   worker.runAgentTask = async () => assert.fail("cancelled task started");
   await worker.handleJob({ id: "job" });
@@ -408,9 +415,10 @@ test("a terminal job event frees the queue while a job request is still in fligh
         });
       }
       if (route === "claim") {
-        return Response.json({ job: { id, kind: "agent.task", attempts: 1, claim_token: id, payload: { prompt: id } } });
+        return Response.json({ job: { id, kind: "agent.task", payload: { prompt: id },
+          status: "running", claimed_by: "worker", attempts: 1, claim_token: id } });
       }
-      return Response.json({});
+      return Response.json({ job: { id, status: "completed", attempts: 1, claim_token: id } });
     });
 
     worker.enqueueWork("job", { id: "first" });
@@ -462,7 +470,8 @@ test("the worker queues only IDs from live events", async (t) => {
 
 test("heartbeat catches cancellation missed by the event stream", async () => {
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex" });
-  const job = { id: "job", kind: "agent.task", claim_token: "claim", payload: { prompt: "slow" } };
+  const job = { id: "job", kind: "agent.task", payload: { prompt: "slow" },
+    status: "running", claimed_by: "worker", attempts: 1, claim_token: "claim" };
   worker.request = async (route) => route.endsWith("/claim") ? { job }
     : route === "/v1/jobs/job" ? { job: { ...job, status: "cancelled" } } : {};
   let started;
@@ -546,7 +555,8 @@ const descendant = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"
 writeFileSync(${JSON.stringify(pidFile)}, String(descendant.pid));
 descendant.unref();
 setInterval(() => {}, 1000);`, { mode: 0o700 });
-  const job = { id: "job", kind: "agent.task", attempts: 1, claim_token: "claim", payload: { prompt: "work" } };
+  const job = { id: "job", kind: "agent.task", payload: { prompt: "work" },
+    status: "running", claimed_by: "worker", attempts: 1, claim_token: "claim" };
   worker.request = async () => ({ job });
   worker.enqueueWork("job", job);
   for (let attempt = 0; attempt < 100; attempt++) {

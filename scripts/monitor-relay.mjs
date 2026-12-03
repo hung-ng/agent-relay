@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -149,7 +150,9 @@ async function withStateTransaction(stateFile, operation) {
 async function appendLog(logFile, event) {
   await mkdir(path.dirname(logFile), { recursive: true, mode: 0o700 });
   const line = Buffer.from(`${stringifyRelayJson(event)}\n`);
-  const handle = await open(logFile, "a", 0o600);
+  // A log pipe without a reader must not keep the scheduled check running.
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NONBLOCK;
+  const handle = await open(logFile, flags, 0o600);
   try {
     // One append keeps concurrent writes from splitting a JSON log record.
     const { bytesWritten } = await handle.write(line);

@@ -976,6 +976,91 @@ test("a worker resends a lost workflow result after its registration changes kin
   assert.equal(requests.filter(({ path }) => path === `${route}/claim`).length, 1);
 });
 
+test("a worker keeps its result when a successful HTTP response does not confirm the job outcome", async (t) => {
+  const responses = [
+    { name: "missing job", receipt: {} },
+    { name: "different job", receipt: { job: { id: "other", status: "completed", attempts: 1 } } },
+    { name: "different attempt", receipt: { job: { id: "inspect", status: "completed", attempts: 2 } } },
+    { name: "different claim", receipt: { job: { id: "inspect", status: "completed", attempts: 1, claim_token: "other" } } },
+    { name: "queued with a claim", receipt: { job: { id: "inspect", status: "queued", attempts: 1, claim_token: "other" } } },
+    { name: "cancelled under a different claim", receipt: { job: { id: "inspect", status: "cancelled", attempts: 1, claim_token: "other" } } },
+    { name: "unfinished job", receipt: { job: { id: "inspect", status: "running", attempts: 1 } } }
+  ];
+  for (const { name, receipt } of responses) await t.test(name, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    const requests = mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    const completePath = "/v1/jobs/inspect/complete";
+    let completions = 0;
+    t.mock.method(globalThis, "fetch", (url, options) => {
+      if (new URL(url).pathname === completePath && ++completions === 1) return Response.json(receipt);
+      return relayFetch(url, options);
+    });
+    const execute = t.mock.method(worker, "runAgentTask", async () => ({ stdout: "result" }));
+    await worker.register();
+    const { job } = await jsonRequest(app, "POST", "/v1/jobs", {
+      id: "inspect", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: "inspect" }
+    });
+
+    const deliveryError = await worker.handleJob(job).then(() => null, (error) => error);
+    assert.equal(app.store.getJob(job.id).status, "running");
+    await worker.heartbeat();
+    await worker.drainPromise;
+
+    assert.equal(execute.mock.callCount(), 1);
+    assert.match(deliveryError?.message ?? "", /relay did not confirm the job outcome/);
+    assert.equal(app.store.getJob(job.id).status, "completed");
+    assert.deepEqual(app.store.getJob(job.id).result, { stdout: "result" });
+    assert.equal(requests.filter(({ path }) => path === completePath).length, 1);
+    assert.equal(worker.jobOutcomes.size, 0);
+  });
+});
+
+test("a worker recovers after a claim response does not confirm its job", async (t) => {
+  for (const invalid of [{ id: "other" }, { status: "queued" }, { claimed_by: "other-worker" }, { attempts: 0 }]) {
+    await t.test(Object.keys(invalid)[0], async (t) => {
+      const app = createServer({ dbPath: ":memory:", token: "" });
+      const worker = new Worker({
+        serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+      });
+      t.after(async () => { await worker.stop(); app.close(); });
+      mockTransport(t, app);
+      const relayFetch = globalThis.fetch;
+      let claims = 0;
+      t.mock.method(globalThis, "fetch", async (url, options) => {
+        const response = await relayFetch(url, options);
+        if (new URL(url).pathname !== "/v1/jobs/review/claim" || ++claims !== 1) return response;
+        const { job } = await response.json();
+        return Response.json({ job: { ...job, ...invalid } });
+      });
+      const execute = t.mock.method(worker, "runAgentTask", async () => ({ stdout: "result" }));
+      await worker.register();
+      const { job } = await jsonRequest(app, "POST", "/v1/jobs", {
+        id: "review", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: "work" }
+      });
+
+      const claimError = await worker.handleJob(job).then(() => null, (error) => error);
+      assert.equal(execute.mock.callCount(), 0);
+      assert.match(claimError?.message ?? "", /relay did not confirm the job claim/);
+      assert.equal(worker.activeJobs.size, 0);
+      assert.equal(worker.jobControllers.size, 0);
+      assert.equal(app.store.getJob(job.id).status, "running");
+
+      await worker.heartbeat();
+      await worker.drainPromise;
+      const completed = app.store.getJob(job.id);
+      assert.equal(completed.status, "completed");
+      assert.equal(completed.attempts, 1);
+      assert.equal(execute.mock.callCount(), 1);
+      assert.equal(claims, 2);
+    });
+  }
+});
+
 test("resending a cached failure wakes the worker for the next attempt", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 9, 23) });
   const app = createServer({ dbPath: ":memory:", token: "" });
