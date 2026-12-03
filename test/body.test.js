@@ -48,11 +48,13 @@ test("HTTP replies with an error if a legacy record cannot be serialized", async
   assert.ok(logged.mock.calls[0].arguments[0] instanceof RangeError);
 });
 
-test("readiness fails if a required store table is missing", async (t) => {
+test("readiness fails if required store tables or columns are missing", async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
   t.after(() => app.close());
   t.mock.method(console, "error", () => {});
   assert.equal((await httpRequest(app, "GET", "/readyz")).body.ok, true);
+  app.store.db.exec("ALTER TABLE jobs DROP COLUMN result");
+  assert.equal((await httpRequest(app, "GET", "/readyz")).status, 500);
   app.store.db.exec("DROP TABLE jobs");
   assert.equal((await httpRequest(app, "GET", "/healthz")).body.ok, true);
   assert.equal((await httpRequest(app, "GET", "/readyz")).status, 500);

@@ -80,15 +80,19 @@ for (const template of ["server", "worker", "monitor", "backup"]) {
   });
 }
 
-test("the rendered worker passes flag-like identities and capabilities as values", async (t) => {
+test("the rendered worker passes flag-like identities, kinds, and capabilities as values", async (t) => {
   const context = await fixture(t);
-  succeeded(render(context, "worker", { AGENT_ID: "--worker", HOST_ID: "--host-name", AGENT_CAPABILITIES: "--custom" }));
+  succeeded(render(context, "worker", {
+    AGENT_ID: "--worker", HOST_ID: "--host-name", AGENT_KIND: "--agent=other", AGENT_CAPABILITIES: "--custom"
+  }));
   const content = await readFile(context.output, "utf8");
   const programArguments = content.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)[1];
   const args = [...programArguments.matchAll(/<string>(.*?)<\/string>/g)].map((match) => match[1]);
   const parsed = parseArgs(args.slice(3));
+  assert.equal(parsed.server, context.env.AGENT_RELAY_URL);
   assert.equal(parsed.agent, "--worker");
   assert.equal(parsed.host, "--host-name");
+  assert.equal(parsed.kind, "--agent=other");
   assert.equal(parsed.capabilities, "--custom");
 });
 

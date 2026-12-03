@@ -330,13 +330,15 @@ test("legacy IDs cannot fill the worker or MCP pending limits", (t) => {
     insertMessage.run(bytes);
     insertJob.run(bytes);
   }
-  for (const id of [".", "..", " \t", "x".repeat(4097)]) {
+  for (const id of [".", "..", " \t", "x".repeat(4105)]) {
     insertMessage.run(Buffer.from(id));
     insertJob.run(Buffer.from(id));
   }
 
   const unicodeId = "é/文件😀�";
   const replyId = `reply:${"x".repeat(4096)}`;
+  const longLegacyId = "x".repeat(4097);
+  insertMessage.run(Buffer.from(longLegacyId));
   store.createMessage({ id: unicodeId, sender: "operator", recipient: "worker" });
   store.createMessage({ id: replyId, sender: "operator", recipient: "worker", type: "reply" });
   store.markMessageDelivered(replyId);
@@ -345,13 +347,14 @@ test("legacy IDs cannot fill the worker or MCP pending limits", (t) => {
 
   for (const idsOnly of [false, true]) {
     const pending = store.getPendingWork("worker", 200, { idsOnly });
-    assert.equal(pending.messages.length, 2);
+    assert.equal(pending.messages.length, 3);
     assert.equal(pending.jobs.length, 1);
-    assert.deepEqual(new Set(pending.messages.map(({ id }) => id)), new Set([unicodeId, replyId]));
+    assert.deepEqual(new Set(pending.messages.map(({ id }) => id)), new Set([unicodeId, replyId, longLegacyId]));
     assert.deepEqual(pending.jobs.map(({ id }) => id), [unicodeId]);
   }
-  assert.deepEqual(store.getPendingMessages("worker", 1).map(({ id }) => id), [unicodeId]);
-  assert.ok(store.getMessages("worker", 3).some(({ payload }) => payload.body === "legacy message"));
+  assert.deepEqual(store.getPendingMessages("worker", 2).map(({ id }) => id), [longLegacyId, unicodeId]);
+  assert.equal(store.markMessageDelivered(longLegacyId).status, "delivered");
+  assert.ok(store.getMessages("worker", 4).some(({ payload }) => payload.body === "legacy message"));
   assert.equal(store.db.prepare("SELECT count(*) AS count FROM jobs").get().count, 205);
 });
 
@@ -375,5 +378,11 @@ test("pending recovery accepts Unicode IDs in UTF-16 databases", async (t) => {
 
     const pending = store.getPendingWork("worker", 1, { idsOnly: true });
     assert.deepEqual(pending.messages, [{ id: validId }]);
+
+    store.registerAgent({ id: "worker", hostId: "host" });
+    store.createJob({ id: validId, kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+    store.claimJob(validId, "worker");
+    store.db.exec("UPDATE agents SET status = 'offline'");
+    assert.deepEqual(store.requeueStaleJobs().map(({ id }) => id), [validId]);
   });
 });

@@ -9,12 +9,10 @@
     <string>@@NODE_BIN@@</string>
     <string>@@AGENT_RELAY_ROOT@@/src/cli.js</string>
     <string>worker</string>
-    <string>--server</string>
-    <string>@@AGENT_RELAY_URL@@</string>
+    <string>--server=@@AGENT_RELAY_URL@@</string>
     <string>--agent=@@AGENT_ID@@</string>
     <string>--host=@@HOST_ID@@</string>
-    <string>--kind</string>
-    <string>@@AGENT_KIND@@</string>
+    <string>--kind=@@AGENT_KIND@@</string>
     <string>--capabilities=@@AGENT_CAPABILITIES@@</string>
   </array>
   <key>WorkingDirectory</key>

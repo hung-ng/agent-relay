@@ -15,9 +15,8 @@ import {
   supportsCapability
 } from "./routing.js";
 
-const ADDRESSABLE_MESSAGE_ID = `relay_addressable_id(
-  id, CAST(id AS BLOB), CASE WHEN type = 'reply' THEN ${MAX_ENCODED_REPLY_ID_LENGTH} ELSE ${MAX_ENCODED_ID_LENGTH} END
-)`;
+const ADDRESSABLE_MESSAGE_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_REPLY_ID_LENGTH})`;
+const ADDRESSABLE_JOB_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_ID_LENGTH})`;
 const now = () => new Date().toISOString();
 
 export class Store {
@@ -116,9 +115,16 @@ export class Store {
 
   checkReady() {
     this.db.prepare(`
-      SELECT EXISTS (SELECT id FROM agents),
-             EXISTS (SELECT id FROM messages),
-             EXISTS (SELECT id FROM jobs)
+      SELECT EXISTS (
+        SELECT id, host_id, kind, capabilities, metadata, status, last_seen, created_at FROM agents
+      ), EXISTS (
+        SELECT id, conversation_id, sender, recipient, type, payload, status, created_at, delivered_at, acknowledged_at
+        FROM messages
+      ), EXISTS (
+        SELECT id, kind, required_capability, requested_by, target_agent, source_host, target_host, payload, status,
+               result, error, attempts, max_attempts, created_at, started_at, completed_at, claimed_by, claim_token
+        FROM jobs
+      )
     `).get();
     return true;
   }
@@ -213,9 +219,8 @@ export class Store {
           AND EXISTS (SELECT 1 FROM agents WHERE agents.id = jobs.target_agent AND agents.status = 'offline')
       `).run(terminal ? "failed" : "queued", error, terminal ? now() : null, row.store_rowid, existing.claim_token, existing.attempts);
       if (result.changes > 0) {
-        const updated = this.db.prepare("SELECT *, CAST(id AS BLOB) AS store_id_bytes FROM jobs WHERE rowid = ?").get(row.store_rowid);
-        // NUL or lossy IDs are unsafe across Node versions. Recover without publishing them.
-        if (updated && !updated.store_id_bytes.includes(0) && Buffer.from(updated.id).equals(updated.store_id_bytes)) jobs.push(this.#job(updated));
+        const updated = this.db.prepare(`SELECT * FROM jobs WHERE rowid = ? AND ${ADDRESSABLE_JOB_ID}`).get(row.store_rowid);
+        if (updated) jobs.push(this.#job(updated));
       }
     }
     return jobs;
@@ -282,7 +287,7 @@ export class Store {
     const jobs = this.db.prepare(`
       SELECT ${columns} FROM jobs
       WHERE target_agent = ? AND status IN ('queued', 'running')
-        AND relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_ID_LENGTH})
+        AND ${ADDRESSABLE_JOB_ID}
       ORDER BY created_at ASC
       LIMIT ?
     `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#job(row));
