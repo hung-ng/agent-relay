@@ -176,6 +176,62 @@ test("pending job state is opt-in for ID-only reads", async (t) => {
   assert.deepEqual(full.value.jobs.find(({ id }) => id === "running-job"), claim.value.job);
 });
 
+test("pending pages advance independently across tied records and stop at their original horizon", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 23) });
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  t.after(() => app.close());
+  app.store.registerAgent({ id: "worker", hostId: "host", kind: "probe", capabilities: ["network.probe"] });
+  const addMessage = (id) => app.store.createMessage({ id, sender: "operator", recipient: "worker" });
+  const addJob = (id, requiredCapability = "network.probe") => app.store.createJob({
+    id, kind: "network.probe", requestedBy: "operator", targetAgent: "worker", requiredCapability
+  });
+  addJob("unsupported", "agent.task");
+  ["m1", "m2", "m3"].forEach(addMessage);
+  for (const id of ["j1", "j2", "j3", "j4", "j5"]) addJob(id);
+
+  const route = "/v1/pending?agent_id=worker&paged=1&ids_only=1&supported_jobs_only=1&limit=2";
+  const pending = async (next = {}) => {
+    const query = new URLSearchParams();
+    if (next.messages) query.set("messages_after", next.messages);
+    if (next.jobs) query.set("jobs_after", next.jobs);
+    const { response, value } = await jsonRequest(app, "GET", `${route}&${query}`, undefined, { "x-agent-id": "worker" });
+    assert.equal(response.status, 200);
+    return value;
+  };
+  const first = await pending();
+  const ids = (page) => page.map(({ id }) => id);
+  assert.deepEqual(ids(first.messages), ["m1", "m2"]);
+  assert.deepEqual(ids(first.jobs), ["j1", "j2"]);
+  assert.equal(first.next.messages, first.messages.at(-1).cursor);
+  assert.equal(first.next.jobs, first.jobs.at(-1).cursor);
+
+  app.store.acknowledgeMessage("m1");
+  app.store.acknowledgeMessage("m2");
+  for (const id of ["j1", "j2"]) {
+    app.store.claimJob(id, "worker");
+    app.store.completeJob(id, {});
+  }
+  addMessage("m4");
+  addJob("j6");
+
+  const second = await pending(first.next);
+  assert.deepEqual(ids(second.messages), ["m3"]);
+  assert.deepEqual(ids(second.jobs), ["j3", "j4"]);
+  assert.equal(second.next.messages, null);
+  assert.equal(typeof second.next.jobs, "string");
+  const third = await pending(second.next);
+  assert.deepEqual(ids(third.messages), ["m3", "m4"]);
+  assert.deepEqual(ids(third.jobs), ["j5"]);
+  assert.equal(typeof third.jobs[0].cursor, "string");
+  assert.deepEqual(third.next, { messages: null, jobs: null });
+
+  for (const cursor of ["malformed", "3.2", "1.9999999999999999999"]) {
+    const { response, value } = await jsonRequest(app, "GET", `${route}&jobs_after=${cursor}`, undefined, { "x-agent-id": "worker" });
+    assert.equal(response.status, 400);
+    assert.equal(value.error, "invalid pending replay cursor");
+  }
+});
+
 test("untargeted jobs replay for their claimant and recover when the claimant goes offline", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 23) });
   const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });

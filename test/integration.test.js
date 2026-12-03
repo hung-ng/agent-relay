@@ -345,10 +345,13 @@ test("worker replay lists compact records and fetches full records before execut
   await worker.replayPending();
   await worker.drainPromise;
 
-  assert.deepEqual(replayResponse, {
-    messages: [{ id: message.id }],
-    jobs: [{ id: job.id, status: "running", attempts: 1 }]
-  });
+  const withoutCursor = ({ cursor, ...item }) => {
+    assert.equal(typeof cursor, "string");
+    return item;
+  };
+  assert.deepEqual(replayResponse.messages.map(withoutCursor), [{ id: message.id }]);
+  assert.deepEqual(replayResponse.jobs.map(withoutCursor), [{ id: job.id, status: "running", attempts: 1 }]);
+  assert.deepEqual(replayResponse.next, { messages: null, jobs: null });
   assert.deepEqual(executed, [message.id, job.id]);
   assert.equal(app.store.getMessage(message.id).status, "acknowledged");
   assert.equal(app.store.getJob(job.id).status, "completed");

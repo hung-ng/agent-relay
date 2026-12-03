@@ -826,6 +826,62 @@ test("stalled cached outcome reads leave successive recovery passes free to repl
   assert.equal(requests.filter(({ path }) => path === "/v1/jobs/next-cached").length, 0);
 });
 
+test("cached replies leave waiting slots for pending messages and jobs", { timeout: 5000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: Date.UTC(2026, 9, 23) });
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { log() {}, error() {} }
+  });
+  const release = Promise.withResolvers();
+  const running = Promise.withResolvers();
+  t.after(async () => { release.resolve(); await worker.stop(); app.close(); });
+  let stallCachedDelivery = false;
+  const requests = mockTransport(t, app, () => 0, (route) => stallCachedDelivery && route === "/v1/messages/cached-0/deliver");
+  const relayFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname === "/v1/messages") {
+      return Response.json({ error: "reply delivery unavailable" }, { status: 503 });
+    }
+    return relayFetch(url, options);
+  });
+  const execute = t.mock.method(worker, "runAgentTask", async ({ prompt }) => {
+    if (prompt === "running") {
+      running.resolve();
+      await release.promise;
+    }
+    return { stdout: prompt };
+  });
+  await worker.start();
+  await nextTurn();
+  const cached = app.store.createMessage({ id: "cached-0", sender: "operator", recipient: "worker", type: "request" });
+  await assert.rejects(worker.handleMessage(cached), /reply delivery unavailable/);
+  assert.equal(worker.messageReplies.has(cached.id), true);
+  stallCachedDelivery = true;
+  const runningJob = app.store.createJob({
+    id: "running", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "running" }
+  });
+  worker.enqueueWork("job", runningJob);
+  await running.promise;
+  for (let index = 1; index < 400; index += 1) {
+    worker.messageReplies.set(`cached-${index}`, { id: `reply:cached-${index}` });
+  }
+  const message = app.store.createMessage({ id: "missed", sender: "operator", recipient: "worker", type: "notice" });
+  const job = app.store.createJob({
+    id: "missed", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "missed" }
+  });
+
+  await advanceTime(t, 15_000);
+
+  assert.deepEqual([...worker.pendingWork.keys()], [`message:${message.id}`, `job:${job.id}`]);
+  assert.equal(requests.filter(({ path }) => path === "/v1/messages/cached-0/deliver").length, 2);
+  release.resolve();
+  await worker.drainPromise;
+  assert.equal(app.store.getMessage(message.id).status, "acknowledged");
+  assert.equal(app.store.getJob(job.id).status, "completed");
+  assert.equal(execute.mock.callCount(), 3);
+});
+
 test("scheduled heartbeat POSTs time out before the next interval when responses are slow", async (t) => {
   const start = Date.UTC(2026, 9, 23);
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
@@ -937,6 +993,77 @@ test("worker replays unfinished work after reconnecting", async (t) => {
     await jsonRequest(app, "GET", "/v1/pending?agent_id=probe%40mini", undefined, { "x-agent-id": "probe@mini" }),
     { messages: [], jobs: [] }
   );
+});
+
+test("pending replay reaches work past a full page of records that fail delivery", { timeout: 5000 }, async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { log() {}, error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname.includes("/blocked-")) return Response.json({ error: "delivery blocked" }, { status: 503 });
+    return relayFetch(url, options);
+  });
+  const execute = t.mock.method(worker, "runAgentTask", async ({ prompt }) => ({ stdout: prompt }));
+  for (let index = 0; index < 205; index += 1) {
+    const id = `blocked-${index}`;
+    app.store.createMessage({ id, sender: "operator", recipient: "worker", type: "notice" });
+    app.store.createJob({ id, kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  }
+  const latestMessage = app.store.createMessage({ id: "latest", sender: "operator", recipient: "worker", type: "notice" });
+  const latestJob = app.store.createJob({
+    id: "latest", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "finish" }
+  });
+
+  await worker.register();
+  for (let pass = 0; pass < 2; pass += 1) {
+    await worker.replayPending();
+    await worker.drainPromise;
+  }
+
+  assert.equal(app.store.getMessage(latestMessage.id).status, "acknowledged");
+  assert.equal(app.store.getJob(latestJob.id).status, "completed");
+  assert.equal(execute.mock.callCount(), 1);
+  assert.equal(app.store.getMessage("blocked-0").status, "queued");
+  assert.equal(app.store.getJob("blocked-0").status, "queued");
+});
+
+test("pending replay resumes after the last admitted record when the queue is full", { timeout: 5000 }, async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+  });
+  const release = Promise.withResolvers();
+  t.after(async () => { release.resolve(); await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  worker.handleMessage = async () => release.promise;
+  await worker.register();
+  for (let index = 0; index < 202; index += 1) {
+    const id = `pending-${index}`;
+    app.store.createMessage({ id, sender: "operator", recipient: "worker", type: "notice" });
+    app.store.createJob({ id, kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  }
+
+  worker.enqueueWork("message", { id: "in-flight" });
+  await worker.replayPending();
+  assert.equal(worker.pendingWork.size, 400);
+  const cursorsBeforeFullRead = { ...worker.pendingCursors };
+  await worker.replayPending();
+  assert.deepEqual(worker.pendingCursors, cursorsBeforeFullRead);
+  assert.equal(worker.pendingWork.size, 400);
+
+  for (const key of ["message:pending-200", "job:pending-200", "message:pending-201", "job:pending-201"]) {
+    // One queued delivery was attempted and failed, so it is still pending in SQLite.
+    assert.ok(worker.takePendingWork());
+    await worker.replayPending();
+    assert.equal(worker.pendingWork.has(key), true, key);
+    assert.equal(worker.pendingWork.size, 400);
+  }
+  assert.deepEqual(worker.pendingCursors, { messages: null, jobs: null });
 });
 
 test("a burst of live jobs stays bounded and its overflow replays from SQLite", { timeout: 5000 }, async (t) => {

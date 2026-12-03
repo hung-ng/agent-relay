@@ -131,8 +131,11 @@ export function createServer({
         const includeJobState = url.searchParams.get("include_job_state") === "1";
         const replyableOnly = url.searchParams.get("replyable_only") === "1";
         const supportedJobsOnly = url.searchParams.get("supported_jobs_only") === "1";
+        const pagination = url.searchParams.get("paged") === "1" ? {
+          messagesAfter: url.searchParams.get("messages_after"), jobsAfter: url.searchParams.get("jobs_after")
+        } : null;
         return sendJson(response, 200, store.getPendingWork(agentId, limit, {
-          idsOnly, includeJobState, replyableOnly, supportedJobsOnly
+          idsOnly, includeJobState, replyableOnly, supportedJobsOnly, pagination
         }));
       }
       const messageAction = url.pathname.match(/^\/v1\/messages\/([^/]+)\/(ack|deliver)$/);

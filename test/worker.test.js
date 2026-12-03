@@ -16,7 +16,8 @@ test("concurrent worker starts share one registration and event stream", async (
   const connect = t.mock.method(worker, "connectEvents", async () => {});
   const heartbeat = t.mock.method(worker, "sendHeartbeat", async () => {});
   t.mock.method(worker, "reconcileActiveJobs", async () => {});
-  t.mock.method(worker, "reconcilePendingWork", async () => {});
+  t.mock.method(worker, "replayPending", async () => {});
+  t.mock.method(worker, "reconcileCachedMessageReplies", async () => {});
   t.mock.method(worker, "reconcileCachedJobOutcomes", async () => {});
 
   const starts = [worker.start(), worker.start()];

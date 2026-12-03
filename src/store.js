@@ -22,6 +22,9 @@ import {
 const ADDRESSABLE_MESSAGE_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_REPLY_ID_LENGTH})`;
 const ADDRESSABLE_JOB_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_ID_LENGTH})`;
 const MESSAGE_REPLY_ROUTE_IS_VALID = "(NOT relay_message_type_expects_reply(type) OR relay_addressable_agent_id(sender, CAST(sender AS BLOB)))";
+const MESSAGE_COLUMNS = "id, conversation_id, sender, recipient, type, payload, status, created_at, delivered_at, acknowledged_at";
+const JOB_COLUMNS = `id, kind, required_capability, requested_by, target_agent, source_host, target_host, payload, status,
+  result, error, attempts, max_attempts, created_at, started_at, completed_at, claimed_by, claim_token`;
 const AGENT_CAPABILITIES = `CASE WHEN ${readableTextSql("capabilities")} THEN capabilities END AS capabilities`;
 const AGENT_COLUMNS = `id, host_id, kind, ${AGENT_CAPABILITIES},
   CASE WHEN ${readableTextSql("metadata")} THEN metadata END AS metadata, status, last_seen, created_at`;
@@ -366,28 +369,28 @@ export class Store {
   }
 
   getPendingWork(agentId, limit = 50, {
-    idsOnly = false, includeJobState = false, replyableOnly = false, supportedJobsOnly = false
+    idsOnly = false, includeJobState = false, replyableOnly = false, supportedJobsOnly = false, pagination = null
   } = {}) {
     validateAgentId(agentId);
     const boundedLimit = normalizeLimit(limit);
-    const columns = idsOnly ? "id" : "*";
     const replyableFilter = replyableOnly ? `AND ${MESSAGE_REPLY_ROUTE_IS_VALID}` : "";
-    const messageColumns = idsOnly ? "id, created_at" : "*";
-    const messageQueries = ["queued", "delivered"].map((status) => `
-      SELECT ${messageColumns} FROM messages
-      WHERE recipient = :agentId AND status = '${status}' AND ${ADDRESSABLE_MESSAGE_ID}
-        AND ${readableJsonSql("payload")}
-      ${replyableFilter}
-    `);
-    const messages = this.db.prepare(`
-      ${messageQueries.join("UNION ALL")}
-      ORDER BY created_at ASC
-      LIMIT :limit
-    `).all({ agentId, limit: boundedLimit }).map((row) => idsOnly ? { id: row.id } : this.#message(row));
+    const paged = pagination !== null;
+    const { rows: messageRows, next: nextMessage } = readPendingRecords(this.db, {
+      table: "messages",
+      columns: idsOnly ? "id" : MESSAGE_COLUMNS,
+      scopes: ["recipient = :agentId AND status = 'queued'", "recipient = :agentId AND status = 'delivered'"],
+      filters: `AND ${ADDRESSABLE_MESSAGE_ID} AND ${readableJsonSql("payload")} ${replyableFilter}`,
+      parameters: { agentId }, limit: boundedLimit, idsOnly, paged, cursor: pagination?.messagesAfter
+    });
+    const result = {
+      messages: messageRows.map((row) => withPendingCursor(idsOnly ? { id: row.id } : this.#message(row), row)),
+      jobs: []
+    };
+    if (paged) result.next = { messages: nextMessage, jobs: null };
     const agent = supportedJobsOnly
       ? this.db.prepare(`SELECT ${AGENT_CAPABILITIES}, kind FROM agents WHERE id = ?`).get(agentId)
       : null;
-    if (supportedJobsOnly && !agent) return { messages, jobs: [] };
+    if (supportedJobsOnly && !agent) return result;
     const jobSupportFilter = agent ? `
       AND CASE
         WHEN NOT ${readableTextSql("payload")} THEN 0
@@ -396,34 +399,29 @@ export class Store {
         ELSE relay_supports_job(:capabilities, :agentKind, required_capability, kind, NULL, NULL, payload)
       END
     ` : "";
-    const jobParameters = { agentId, limit: boundedLimit };
+    const jobParameters = { agentId };
     if (agent) Object.assign(jobParameters, { capabilities: agent.capabilities, agentKind: agent.kind });
-    const jobColumns = idsOnly && includeJobState ? "id, status, attempts" : columns;
+    const jobIdColumns = includeJobState ? "id, status, attempts" : "id";
     const jobPayloadFilter = !idsOnly && !agent ? `AND ${readableJsonSql("payload")}` : "";
     const jobResultFilter = !idsOnly || agent ? `AND (result IS NULL OR result = '' OR ${readableJsonSql("result")})` : "";
-    const orderedColumns = idsOnly ? `${jobColumns}, created_at` : jobColumns;
-    // Merge oldest-first index scans so SQLite can stop once the page is full.
-    const jobQueries = [
-      "target_agent = :agentId AND status = 'queued'",
-      "target_agent = :agentId AND status = 'running'",
-      "target_agent IS NULL AND status = 'running' AND claimed_by = :agentId"
-    ].map((scope) => `
-      SELECT ${orderedColumns} FROM jobs
-      WHERE ${scope}
-        AND ${ADDRESSABLE_JOB_ID}
-        ${jobSupportFilter}
-        ${jobPayloadFilter}
-        ${jobResultFilter}
-    `);
-    const jobs = this.db.prepare(`
-      SELECT ${jobColumns} FROM (
-        ${jobQueries.join("UNION ALL")}
-        ORDER BY created_at ASC
-        LIMIT :limit
-      )
-      ORDER BY created_at ASC
-    `).all(jobParameters).map((row) => idsOnly ? { ...row } : this.#job(row));
-    return { messages, jobs };
+    const { rows: jobRows, next: nextJob } = readPendingRecords(this.db, {
+      table: "jobs",
+      columns: idsOnly ? jobIdColumns : JOB_COLUMNS,
+      scopes: [
+        "target_agent = :agentId AND status = 'queued'",
+        "target_agent = :agentId AND status = 'running'",
+        "target_agent IS NULL AND status = 'running' AND claimed_by = :agentId"
+      ],
+      filters: `AND ${ADDRESSABLE_JOB_ID} ${jobSupportFilter} ${jobPayloadFilter} ${jobResultFilter}`,
+      parameters: jobParameters, limit: boundedLimit, idsOnly, paged, cursor: pagination?.jobsAfter
+    });
+    result.jobs = jobRows.map((row) => {
+      if (!idsOnly) return withPendingCursor(this.#job(row), row);
+      const { id, status, attempts } = row;
+      return withPendingCursor(includeJobState ? { id, status, attempts } : { id }, row);
+    });
+    if (paged) result.next.jobs = nextJob;
+    return result;
   }
 
   markMessageDelivered(id) {
@@ -616,6 +614,58 @@ export class Store {
       claim_token: row.claim_token
     };
   }
+}
+
+function readPendingRecords(db, { table, columns, scopes, filters, parameters, limit, idsOnly, paged, cursor }) {
+  const page = paged ? pendingPageBounds(db, table, cursor) : null;
+  const orderedColumns = idsOnly ? `${columns}, created_at` : columns;
+  const pageColumn = page ? ", rowid AS pending_rowid" : "";
+  const order = page ? "created_at ASC, pending_rowid ASC" : "created_at ASC";
+  let range = "";
+  if (page) {
+    range = "AND rowid <= :through";
+    if (page.after !== undefined) {
+      // The anchor is retained when its message is acknowledged or its job finishes.
+      range += ` AND (created_at, rowid) > ((SELECT created_at FROM ${table} WHERE rowid = :after), :after)`;
+    }
+  }
+  // Merge oldest-first index scans and look one record ahead only when a cursor was requested.
+  const scans = scopes.map((scope) => `
+    SELECT ${orderedColumns}${pageColumn} FROM ${table}
+    WHERE ${scope} ${filters} ${range}
+  `);
+  const merged = `${scans.join("UNION ALL")} ORDER BY ${order} LIMIT :limit`;
+  const sql = page
+    ? `SELECT ${columns}, CAST(pending_rowid AS TEXT) AS pending_position FROM (${merged}) ORDER BY ${order}`
+    : merged;
+  const rows = db.prepare(sql).all({ ...parameters, ...page, limit: page ? limit + 1 : limit });
+  const selected = rows.slice(0, limit);
+  if (page) {
+    for (const row of selected) row.cursor = `${row.pending_position}.${page.through}`;
+  }
+  return { rows: selected, next: page && rows.length > limit ? selected.at(-1).cursor : null };
+}
+
+function withPendingCursor(record, row) {
+  if (row.cursor !== undefined) record.cursor = row.cursor;
+  return record;
+}
+
+function pendingPageBounds(db, table, cursor) {
+  if (cursor == null) {
+    // A sweep ends at the last row present when it began, even while new work keeps arriving.
+    const { through } = db.prepare(`SELECT CAST(COALESCE(MAX(rowid), 0) AS TEXT) AS through FROM ${table}`).get();
+    return { through: BigInt(through) };
+  }
+  const match = /^(-?\d{1,19})\.(-?\d{1,19})$/.exec(cursor);
+  if (match) {
+    const after = BigInt(match[1]);
+    const through = BigInt(match[2]);
+    const minRowId = -(1n << 63n);
+    const maxRowId = (1n << 63n) - 1n;
+    if (after >= minRowId && through <= maxRowId && after <= through) return { after, through };
+  }
+  throw Object.assign(new Error("invalid pending replay cursor"), { status: 400 });
 }
 
 function normalizeLimit(value) {

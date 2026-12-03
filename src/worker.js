@@ -42,6 +42,8 @@ export class Worker {
     this.jobOutcomes = new Map();
     this.messageReplies = new Map();
     this.pendingWork = new Map();
+    this.pendingCursors = { messages: null, jobs: null };
+    this.replayJobsFirst = false;
     this.drainPromise = null;
     this.registrationRetryAt = 0;
     this.reconnectDelayMs = FIRST_RECONNECT_DELAY_MS;
@@ -57,7 +59,8 @@ export class Worker {
         this.heartbeatTimer = setInterval(() => {
           this.sendHeartbeat().catch(logRecoveryError);
           if (!this.activeJobReconciliationPromise) this.reconcileActiveJobs().catch(logRecoveryError);
-          if (!this.replayPromise) this.reconcilePendingWork().catch(logRecoveryError);
+          if (!this.replayPromise) this.replayPending().catch(logRecoveryError);
+          if (!this.replyReconciliationPromise) this.reconcileCachedMessageReplies().catch(logRecoveryError);
           if (!this.outcomeReconciliationPromise) {
             this.reconcileCachedJobOutcomes().catch(logRecoveryError);
           }
@@ -94,7 +97,8 @@ export class Worker {
     this.pendingWork.clear();
     await Promise.allSettled([
       this.startupPromise, this.registrationPromise, this.connectionPromise, this.heartbeatPromise,
-      this.activeJobReconciliationPromise, this.outcomeReconciliationPromise, this.replayPromise, this.drainPromise
+      this.activeJobReconciliationPromise, this.outcomeReconciliationPromise, this.replyReconciliationPromise,
+      this.replayPromise, this.drainPromise
     ]);
   }
 
@@ -159,7 +163,9 @@ export class Worker {
   }
 
   async reconcileWork() {
-    const passes = await Promise.allSettled([this.reconcileActiveJobs(), this.reconcilePendingWork()]);
+    const passes = await Promise.allSettled([
+      this.reconcileActiveJobs(), this.replayPending(), this.reconcileCachedMessageReplies()
+    ]);
     throwRecoveryErrors(passes.flatMap((pass) => pass.status === "rejected" ? [pass.reason] : []));
   }
 
@@ -171,10 +177,12 @@ export class Worker {
     return this.activeJobReconciliationPromise;
   }
 
-  reconcilePendingWork() {
+  reconcileCachedMessageReplies() {
     if (this.stopped) return Promise.resolve();
-    for (const id of this.messageReplies.keys()) this.enqueueWork("message", { id }, { fromReplay: true });
-    return this.replayPending();
+    if (!this.replyReconciliationPromise) {
+      this.replyReconciliationPromise = this.checkCachedMessageReplies().finally(() => { this.replyReconciliationPromise = null; });
+    }
+    return this.replyReconciliationPromise;
   }
 
   reconcileCachedJobOutcomes() {
@@ -198,6 +206,21 @@ export class Worker {
         if (error.status === 404) active.controller.abort();
         else if (this.stopped) throw error;
         else errors.push(error);
+      }
+    }
+    throwRecoveryErrors(errors);
+  }
+
+  async checkCachedMessageReplies() {
+    const errors = [];
+    for (const id of [...this.messageReplies.keys()]) {
+      if (this.stopped) break;
+      if (!this.messageReplies.has(id)) continue;
+      try {
+        await this.handleMessage({ id });
+      } catch (error) {
+        if (this.stopped) throw error;
+        errors.push(new Error(`agent-relay message ${id}: ${error.message}`, { cause: error }));
       }
     }
     throwRecoveryErrors(errors);
@@ -245,7 +268,7 @@ export class Worker {
 
   async connectEvents({ registered = false } = {}) {
     const logReplayError = (error) => {
-      if (!this.stopped) this.logger.error(`agent-relay pending replay failed: ${error.message}`);
+      if (!this.stopped) this.logger.error(`agent-relay recovery after connecting failed: ${error.message}`);
     };
     while (!this.stopped) {
       let response;
@@ -272,6 +295,7 @@ export class Worker {
           throw new Error(`event stream failed: ${response.status}`);
         }
         streamOpenedAt = performance.now();
+        this.reconcileCachedMessageReplies().catch(logReplayError);
         this.replayAfterConnecting().catch(logReplayError);
         await this.consumeEvents(response.body);
         if (!this.stopped) throw new Error("event stream closed");
@@ -290,7 +314,10 @@ export class Worker {
         }
       }
       if (this.stopped) break;
-      if (connectController && streamOpenedAt === undefined) this.replayPending().catch(logReplayError);
+      if (connectController && streamOpenedAt === undefined) {
+        this.reconcileCachedMessageReplies().catch(logReplayError);
+        this.replayPending().catch(logReplayError);
+      }
       const waitMs = Math.max(this.reconnectDelayMs, this.registrationCooldownMs, Math.ceil(eventRetryAt - performance.now()));
       await timers.setTimeout(waitMs, null, { signal: this.abortController.signal }).catch(() => {});
       this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
@@ -346,12 +373,36 @@ export class Worker {
   }
 
   async readPending() {
-    const replyableOnly = this.repliesToMessages ? "&replyable_only=1" : "";
-    const pending = await this.request(
-      `/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=${PENDING_BATCH_LIMIT}&ids_only=1&include_job_state=1&supported_jobs_only=1${replyableOnly}`
-    );
-    for (const message of pending.messages ?? []) this.enqueueWork("message", message, { fromReplay: true });
-    for (const job of pending.jobs ?? []) this.enqueueWork("job", job, { fromReplay: true });
+    const { messages, jobs } = this.pendingCursors;
+    const params = new URLSearchParams({
+      agent_id: this.agentId, limit: String(PENDING_BATCH_LIMIT), ids_only: "1",
+      include_job_state: "1", supported_jobs_only: "1", paged: "1"
+    });
+    if (this.repliesToMessages) params.set("replyable_only", "1");
+    if (messages) params.set("messages_after", messages);
+    if (jobs) params.set("jobs_after", jobs);
+    const pending = await this.request(`/v1/pending?${params}`).catch((error) => {
+      if (error.status === 400) this.pendingCursors = { messages: null, jobs: null };
+      throw error;
+    });
+    const scopes = [["messages", "message"], ["jobs", "job"]];
+    if (this.replayJobsFirst) scopes.reverse();
+    for (const [field, type] of scopes) {
+      this.pendingCursors[field] = this.enqueuePendingPage(type, pending[field] ?? [], this.pendingCursors[field], pending.next?.[field]);
+    }
+  }
+
+  enqueuePendingPage(type, items, cursor, next) {
+    let blocked = false;
+    for (const item of items) {
+      const admission = this.enqueueWork(type, item, { fromReplay: true });
+      if (admission === "queued") this.replayJobsFirst = type === "message";
+      if (admission === "full") blocked = true;
+      // Advance only past work the worker has taken in, while still applying every requeue hint.
+      if (!blocked && typeof item?.cursor === "string") cursor = item.cursor;
+    }
+    if (blocked) return cursor;
+    return typeof next === "string" ? next : null;
   }
 
   get repliesToMessages() {
@@ -374,7 +425,7 @@ export class Worker {
   enqueueWork(type, item, { fromReplay = false } = {}) {
     const id = item?.id;
     if (this.stopped || !id) return;
-    if (type === "message" && this.activeMessages.has(id)) return;
+    if (type === "message" && (this.activeMessages.has(id) || this.messageReplies.has(id))) return;
     if (type === "job") {
       const active = this.jobControllers.get(id);
       if (item.status === "queued" && Number.isSafeInteger(item.attempts) && item.attempts >= 0) {
@@ -397,9 +448,10 @@ export class Worker {
       if (fromReplay) waiting.fromReplay = true;
       return;
     }
-    if (this.pendingWork.size >= MAX_PENDING_WORK && (!fromReplay || !this.dropNewestLiveWork())) return;
+    if (this.pendingWork.size >= MAX_PENDING_WORK && (!fromReplay || !this.dropNewestLiveWork())) return "full";
     this.pendingWork.set(key, { type, item: { id }, fromReplay });
     this.startDrain();
+    return "queued";
   }
 
   dropNewestLiveWork() {

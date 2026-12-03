@@ -107,9 +107,11 @@ Workers replay unfinished messages and jobs when the event stream connects or re
 
 Workers request compact live events with `compact=1` on `/v1/events`. Those events carry record IDs and routing fields. Clients that omit the parameter receive full records in their events.
 
-Each worker executes one item at a time while continuing to read events. Every 15 seconds it sends a heartbeat and starts any recovery checks that have finished their previous pass. Heartbeat requests time out after ten seconds, allowing the next scheduled request to retry before the coordinator's 45-second stale threshold. Slow claim status reads do not delay pending replay or heartbeat requests. The relay lists IDs for up to 200 pending messages and 200 jobs per pass. Job status and attempt counts let recovery recognize requeues when the live event is missed. The worker fetches each full record when it delivers a message or claims a job. A failed pending read leaves the live event stream open, and later recovery passes retry it. This recovers missed wakeups and drains backlogs larger than one batch. Workers register again after reconnecting or when a heartbeat reports that their registration is missing.
+Each worker executes one item at a time while continuing to read events. Every 15 seconds it sends a heartbeat and starts any recovery checks that have finished their previous pass. Heartbeat requests time out after ten seconds, allowing the next scheduled request to retry before the coordinator's 45-second stale threshold. Claim checks, pending replay, and cached reply delivery run independently. The relay lists IDs for up to 200 pending messages and 200 jobs per pass. Job status and attempt counts let recovery recognize requeues when the live event is missed. The worker fetches each full record when it delivers a message or claims a job. A failed pending read leaves the live event stream open, and later recovery passes retry it. This recovers missed wakeups and drains backlogs larger than one batch. Workers register again after reconnecting or when a heartbeat reports that their registration is missing.
 
 Workers keep up to 400 waiting IDs in memory. Pending replay can replace a newer live notification when the queue is full. Displaced work stays in SQLite for a later pass.
+
+Pending replay advances through a bounded sweep of messages and jobs, then starts again at the oldest work. A full page of failed deliveries can stay pending while later records get a chance to run. When the waiting queue fills, replay resumes at the first record it could not queue and shares newly available slots between messages and jobs. Workers use the original first-page behavior with older coordinators that do not return cursors.
 
 Workers replay jobs that match the capabilities and kind in their current registration. Incompatible jobs stay in the store without taking up the replay batch. Replay and inbox reads skip records with unreadable stored JSON before applying the limit.
 
@@ -129,7 +131,7 @@ Execution can repeat after a disconnect or retry. Tasks with side effects must t
 
 While a worker stays running, it retains undelivered job results and message replies so it can resend them after a network error without repeating the same execution. A job result can be resent while another task is running. These cached results do not survive a worker restart. If a reply linked to the request was stored before the worker stopped, the restarted worker acknowledges the request without running it again.
 
-Heartbeats also revisit cached message replies when an acknowledgement response was lost. If the server already acknowledged the message, the worker releases the cached reply without running the task again.
+Cached replies are retried outside the waiting queue, even while another task is running. If the server already acknowledged the message, the worker releases the cached reply without running the task again.
 
 ## Run a Codex workflow
 
