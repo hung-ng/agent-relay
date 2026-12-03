@@ -23,6 +23,8 @@ The renderer validates the values used by the selected template before creating 
 
 The renderer creates missing data, log, backup, and output directories with mode `0700` as needed by the template. `AGENT_RELAY_DATA` defaults to `AGENT_RELAY_ROOT/data`; `AGENT_RELAY_LOG_DIR` defaults to `AGENT_RELAY_DATA/logs`. The monitor also writes to `AGENT_RELAY_DATA/logs`, so the renderer prepares that directory when launchd logs go elsewhere. Existing directory permissions stay unchanged.
 
+For absolute stdout and stderr paths, the renderer checks that existing logs can be opened for append. New logs need a writable parent that already exists or will be created by the render.
+
 Values are escaped for XML and inserted once. Text such as `@@AGENT_ID@@` inside a token or path stays literal. The renderer replaces the plist atomically with mode `0600` and preserves the existing plist if validation or replacement fails. Run `plutil -lint -- "$HOME/Library/LaunchAgents/com.agent-relay.server.plist"` before loading it with `launchctl bootstrap`.
 
 Keep the environment files and rendered plists outside version control. The rendered files contain the bearer token.

@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { backupDatabase } from "../scripts/backup-db.mjs";
 import { checkRelay, runMonitor } from "../scripts/monitor-relay.mjs";
 
@@ -1528,6 +1529,54 @@ test("requeues a running job when its worker goes offline", () => {
   assert.ok(failed.completed_at);
   assert.equal(failed.claimed_by, null);
   store.close();
+});
+
+test("store startup waits for short locks before enabling WAL", { timeout: 10000 }, async (t) => {
+  for (const mode of ["EXCLUSIVE", "IMMEDIATE"]) await t.test(mode, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-startup-lock-"));
+    const dbPath = path.join(root, "agent-relay.db");
+    const holder = new DatabaseSync(dbPath);
+    holder.exec(`PRAGMA journal_mode = DELETE; CREATE TABLE restored (value INTEGER); BEGIN ${mode};
+      INSERT INTO restored VALUES (42);`);
+    const child = spawn(process.execPath, ["--input-type=module", "-e", `
+      import { writeSync } from "node:fs";
+      const { Store } = await import(process.argv[1]);
+      writeSync(1, "opening\\n");
+      const store = new Store(process.argv[2]);
+      try {
+        const { value } = store.db.prepare("SELECT value FROM restored").get();
+        const { journal_mode } = store.db.prepare("PRAGMA journal_mode").get();
+        const { timeout } = store.db.prepare("PRAGMA busy_timeout").get();
+        console.log(JSON.stringify({ value, journal_mode, timeout }));
+      } finally { store.close(); }
+    `, new URL("../src/store.js", import.meta.url).href, dbPath], {
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    const exited = once(child, "close");
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (data) => { stdout += data; });
+    child.stderr.on("data", (data) => { stderr += data; });
+    t.after(async () => {
+      holder.close();
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await exited;
+      await rm(root, { recursive: true, force: true });
+    });
+
+    await Promise.race([
+      once(child.stdout, "data", { signal: AbortSignal.timeout(2000) }),
+      exited.then(() => assert.fail(`store exited before opening: ${stderr}`))
+    ]);
+    await delay(150);
+    holder.exec("COMMIT");
+    const [code] = await exited;
+
+    assert.equal(code, 0, stderr);
+    const [opening, receipt] = stdout.trim().split("\n");
+    assert.equal(opening, "opening");
+    assert.deepEqual(JSON.parse(receipt), { value: 42, journal_mode: "wal", timeout: 5000 });
+  });
 });
 
 test("scheduled stale maintenance retries after a database write lock", async (t) => {

@@ -409,7 +409,7 @@ export class Worker {
 
   handleEvent({ event, data }) {
     if (!data || typeof data !== "object") return;
-    if ((event === "job.created" || event === "job.queued") && data.target_agent === this.agentId) {
+    if ((event === "job.created" || event === "job.queued") && (data.target_agent ?? data.retry_agent) === this.agentId) {
       this.enqueueWork("job", data);
     }
     if (["job.cancelled", "job.failed", "job.completed"].includes(event)) {

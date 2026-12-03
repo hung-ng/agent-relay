@@ -1434,6 +1434,50 @@ test("a worker resends a lost workflow result after its registration changes kin
   assert.equal(requests.filter(({ path }) => path === `${route}/claim`).length, 1);
 });
 
+test("workers retry legacy jobs that have no target", async (t) => {
+  for (const cause of ["retryable failure", "worker went offline"]) await t.test(cause, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+      logger: { log() {}, error() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    const requests = mockTransport(t, app);
+    const executions = [];
+    worker.runAgentTask = async ({ prompt }) => {
+      const { attempts } = app.store.getJob("legacy");
+      executions.push(attempts);
+      if (attempts === 1) throw new Error("try again");
+      return { stdout: prompt };
+    };
+    const job = app.store.createJob({
+      id: "legacy", kind: "agent.task", requestedBy: "operator", requiredCapability: "agent.task", payload: { prompt: "work" }
+    });
+
+    if (cause === "worker went offline") {
+      await worker.register();
+      app.store.claimJob(job.id, worker.agentId);
+      app.store.db.prepare("UPDATE agents SET status = 'offline' WHERE id = ?").run(worker.agentId);
+      const [requeued] = app.store.refreshStaleJobs();
+      assert.equal(requeued.status, "queued");
+    }
+
+    await worker.start();
+    await nextTurn();
+    if (cause === "retryable failure") worker.enqueueWork("job", job);
+    await worker.drainPromise;
+
+    const completed = app.store.getJob(job.id);
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.attempts, 2);
+    assert.equal(completed.target_agent, null);
+    assert.equal(completed.claimed_by, worker.agentId);
+    assert.deepEqual(completed.result, { stdout: "work" });
+    assert.deepEqual(executions, cause === "retryable failure" ? [1, 2] : [2]);
+    assert.equal(requests.filter(({ path }) => path === "/v1/pending").length, 1);
+  });
+});
+
 test("a worker can resend a completed result while the next task is running", { timeout: 2000 }, async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "" });
   const worker = new Worker({

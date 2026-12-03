@@ -365,6 +365,174 @@ test("CLI preserves an installed plist when the temporary write fails", { skip: 
   assert.deepEqual(await readdir(directory), ["rendered.plist"]);
 });
 
+test("CLI rejects log paths launchd cannot append before replacing its plist", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async (t) => {
+  for (const [name, stream] of [
+    ["read-only directory", "StandardOutPath"],
+    ["read-only standard output", "StandardOutPath"],
+    ["read-only standard error", "StandardErrorPath"]
+  ]) await t.test(name, async (t) => {
+    const context = await fixture(t);
+    const logs = path.join(context.temporary, "logs & data");
+    const agentId = 'worker@"test"';
+    const log = path.join(logs, `${agentId}${stream === "StandardOutPath" ? "" : ".error"}.log`);
+    await mkdir(logs, { mode: 0o700 });
+    await mkdir(path.dirname(context.output));
+    await writeFile(context.output, previousPlist);
+    await chmod(context.output, 0o644);
+    const directoryOnly = name === "read-only directory";
+    if (!directoryOnly) await writeFile(log, "previous log", { mode: 0o400 });
+    if (directoryOnly) await chmod(logs, 0o500);
+
+    let result;
+    try {
+      result = render(context, "worker", { AGENT_RELAY_LOG_DIR: logs, AGENT_ID: agentId });
+      assert.equal(await mode(logs), directoryOnly ? 0o500 : 0o700);
+    } finally {
+      if (directoryOnly) await chmod(logs, 0o700);
+    }
+
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, new RegExp(`${stream}:.*EACCES`));
+    assert.equal(await readFile(context.output, "utf8"), previousPlist);
+    assert.equal(await mode(context.output), 0o644);
+    assert.deepEqual(await readdir(context.root), []);
+    if (directoryOnly) assert.deepEqual(await readdir(logs), []);
+    else {
+      assert.equal(await readFile(log, "utf8"), "previous log");
+      assert.equal(await mode(log), 0o400);
+    }
+  });
+});
+
+test("CLI accepts appendable logs and a read-only backup data parent", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async (t) => {
+  const context = await fixture(t);
+  const data = path.join(context.temporary, "backup data");
+  const logs = path.join(context.temporary, "launchd logs");
+  await mkdir(path.join(data, "backups"), { recursive: true });
+  await mkdir(logs);
+  const logPaths = ["backup.log", "backup.error.log"].map((name) => path.join(logs, name));
+  for (const log of logPaths) await writeFile(log, "previous log", { mode: 0o640 });
+  try {
+    await chmod(data, 0o500);
+    await chmod(logs, 0o500);
+    succeeded(render(context, "backup", { AGENT_RELAY_DATA: data, AGENT_RELAY_LOG_DIR: logs }));
+    assert.equal(await mode(data), 0o500);
+    assert.equal(await mode(logs), 0o500);
+  } finally {
+    await chmod(data, 0o700);
+    await chmod(logs, 0o700);
+  }
+  for (const log of logPaths) {
+    assert.equal(await readFile(log, "utf8"), "previous log");
+    assert.equal(await mode(log), 0o640);
+  }
+});
+
+test("CLI checks the parent of a missing log directory before creating data", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async (t) => {
+  const context = await fixture(t);
+  const parent = path.join(context.temporary, "log parent");
+  await mkdir(parent, { mode: 0o500 });
+  try {
+    const result = render(context, "server", { AGENT_RELAY_LOG_DIR: path.join(parent, "missing", "logs") });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /StandardOutPath:.*EACCES/);
+    assert.deepEqual(await readdir(parent), []);
+    assert.deepEqual(await readdir(context.root), []);
+    await assert.rejects(stat(context.output), { code: "ENOENT" });
+  } finally {
+    await chmod(parent, 0o700);
+  }
+});
+
+test("CLI requires custom log parents to exist or be prepared by the renderer", async (t) => {
+  const context = await fixture(t);
+  const template = path.join(context.temporary, "custom.plist.template");
+  const missing = path.join(context.temporary, "missing", "logs");
+  const targetLog = path.join(missing, "custom.log");
+  const linkedLog = path.join(context.temporary, "linked.log");
+  await symlink(targetLog, linkedLog);
+  await mkdir(path.dirname(context.output));
+  await writeFile(context.output, previousPlist);
+  await chmod(context.output, 0o644);
+  for (const log of [targetLog, linkedLog]) {
+    await writeFile(template, `<?xml version="1.0"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.agent-relay.custom</string>
+  <key>StandardOutPath</key><string>${log}</string>
+  <key>StandardErrorPath</key><string>@@AGENT_RELAY_LOG_DIR@@/custom.error.log</string>
+</dict></plist>`);
+    const result = render(context, "server", {}, [template, context.output]);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /StandardOutPath:.*ENOENT/);
+    assert.equal(await readFile(context.output, "utf8"), previousPlist);
+    assert.equal(await mode(context.output), 0o644);
+    assert.deepEqual(await readdir(context.root), []);
+    await assert.rejects(stat(missing), { code: "ENOENT" });
+  }
+
+  succeeded(render(context, "server", { AGENT_RELAY_LOG_DIR: missing }, [template, context.output]));
+  assert.equal(await mode(missing), 0o700);
+  await assert.rejects(stat(targetLog), { code: "ENOENT" });
+  await writeFile(targetLog, "previous log", { mode: 0o640 });
+  succeeded(render(context, "server", {}, [template, context.output]));
+  assert.equal(await readFile(targetLog, "utf8"), "previous log");
+  assert.equal(await mode(targetLog), 0o640);
+});
+
+test("CLI checks dangling log directories against the directory creation order", { skip: process.platform === "win32" }, async (t) => {
+  const context = await fixture(t);
+  const target = path.join(context.temporary, "missing-logs");
+  const alias = path.join(context.temporary, "logs");
+  await symlink(target, alias);
+
+  const result = render(context, "server", { AGENT_RELAY_LOG_DIR: alias });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /ENOENT/);
+  assert.deepEqual(await readdir(context.root), []);
+  await assert.rejects(stat(context.output), { code: "ENOENT" });
+
+  succeeded(render(context, "server", { AGENT_RELAY_LOG_DIR: alias, AGENT_RELAY_DATA: target }));
+  assert.equal(await mode(target), 0o700);
+  assert.deepEqual(await readdir(target), []);
+});
+
+test("CLI resolves relative log symlinks from the physical parent directory", { skip: process.platform === "win32" }, async (t) => {
+  const context = await fixture(t);
+  const template = path.join(context.temporary, "custom.plist.template");
+  const realDirectory = path.join(context.temporary, "nested", "output");
+  const realLogs = path.join(context.temporary, "nested", "logs");
+  const unrelatedLogs = path.join(context.temporary, "logs");
+  const alias = path.join(context.temporary, "output");
+  const filename = path.join(alias, "stdout.log");
+  await mkdir(realDirectory, { recursive: true });
+  await mkdir(unrelatedLogs);
+  await symlink(realDirectory, alias);
+  await symlink("../logs/current.log", filename);
+  await mkdir(path.dirname(context.output));
+  await writeFile(context.output, previousPlist);
+  await writeFile(template, `<?xml version="1.0"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.agent-relay.custom</string>
+  <key>StandardOut&#80;ath</key><string >${filename}</string>
+  <key>StandardErrorPath</key><string>@@AGENT_RELAY_LOG_DIR@@/custom.error.log</string>
+</dict></plist>`);
+
+  const result = render(context, "server", { AGENT_RELAY_LOG_DIR: unrelatedLogs }, [template, context.output]);
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /StandardOutPath:.*ENOENT/);
+  assert.equal(await readFile(context.output, "utf8"), previousPlist);
+  await assert.rejects(stat(realLogs), { code: "ENOENT" });
+
+  succeeded(render(context, "server", { AGENT_RELAY_LOG_DIR: realLogs }, [template, context.output]));
+  assert.equal(await mode(realLogs), 0o700);
+  await assert.rejects(stat(filename), { code: "ENOENT" });
+});
+
 test("CLI leaves an existing output directory intact when replacement fails", async (t) => {
   const context = await fixture(t);
   await mkdir(context.output, { recursive: true });

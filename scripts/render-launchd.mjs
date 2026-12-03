@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { constants } from "node:fs";
-import { access, lstat, mkdir, readFile, stat } from "node:fs/promises";
+import { access, lstat, mkdir, open, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { isIP } from "node:net";
 import { domainToASCII } from "node:url";
 import { promisify } from "node:util";
@@ -101,11 +101,15 @@ async function main() {
   for (const suffix of ["logs", "backups"]) {
     if (template.includes(`@@AGENT_RELAY_DATA@@/${suffix}`)) directories.add(path.join(data, suffix));
   }
-  for (const directory of [...directories, path.dirname(path.resolve(outputPath))]) await validateDirectory(directory);
+  const plannedDirectories = [];
+  for (const directory of [...directories, path.dirname(outputPath)]) {
+    plannedDirectories.push((await validateDirectory(directory, { plannedDirectories })).realPath);
+  }
   const output = await lstat(outputPath).catch((error) => { if (error.code !== "ENOENT") throw error; });
   if (output?.isDirectory()) throw new Error("output must be a file");
 
   const rendered = template.replace(placeholders, (_, name) => escapeXml(values[name]));
+  await validateLogPaths(rendered, plannedDirectories);
   for (const directory of directories) await mkdir(directory, { recursive: true, mode: 0o700 });
   await writePrivateFile(outputPath, rendered);
   console.log(`wrote ${outputPath}`);
@@ -151,17 +155,83 @@ function monitorHostname(host) {
   return hostname;
 }
 
-async function validateDirectory(directory) {
+async function validateDirectory(directory, { writable = false, plannedDirectories = [] } = {}) {
   try {
     if (!(await stat(directory)).isDirectory()) throw new Error(`not a directory: ${directory}`);
   } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-    await validateDirectory(path.dirname(directory));
+    const parent = path.dirname(directory);
+    if (error.code !== "ENOENT" || directory === parent) throw error;
+    const target = await readLinkIfPresent(directory);
+    if (target) {
+      const resolved = await validateDirectory(linkTarget(parent, target), { writable, plannedDirectories });
+      if (resolved.missing && !willCreateDirectory(resolved.realPath, plannedDirectories)) throw error;
+      return resolved;
+    }
+    const resolved = await validateDirectory(parent, { writable, plannedDirectories });
+    return { realPath: path.join(resolved.realPath, path.basename(directory)), missing: error };
   }
+  if (writable) await access(directory, constants.W_OK | constants.X_OK);
+  return { realPath: await realpath(directory) };
+}
+
+function willCreateDirectory(directory, plannedDirectories) {
+  return plannedDirectories.some((planned) => {
+    const relative = path.relative(directory, planned);
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  });
+}
+
+function readLinkIfPresent(filename) {
+  return readlink(filename).catch((error) => {
+    if (error.code !== "ENOENT" && error.code !== "EINVAL") throw error;
+  });
+}
+
+function linkTarget(parent, target) {
+  // Preserve dot-dot segments until the filesystem has followed any symlinks in the parent.
+  return path.isAbsolute(target) ? target : `${parent}${path.sep}${target}`;
+}
+
+async function validateLogPaths(plist, plannedDirectories) {
+  const logPaths = plist.replace(/<!--[\s\S]*?-->/g, "")
+    .matchAll(/<key\s*>([^<]*)<\/key\s*>\s*<string\s*>([^<]*)<\/string\s*>/g);
+  for (const [, key, value] of logPaths) {
+    const field = unescapeXml(key).trim();
+    if (field !== "StandardOutPath" && field !== "StandardErrorPath") continue;
+    try {
+      const filename = unescapeXml(value);
+      if (path.isAbsolute(filename)) await validateLogPath(filename, plannedDirectories);
+    } catch (error) {
+      throw new Error(`${field}: ${error.message}`);
+    }
+  }
+}
+
+async function validateLogPath(filename, plannedDirectories) {
+  const existing = await stat(filename).catch((error) => { if (error.code !== "ENOENT") throw error; });
+  if (!existing) {
+    const parent = path.dirname(filename);
+    const target = await readLinkIfPresent(filename);
+    if (target) return validateLogPath(linkTarget(parent, target), plannedDirectories);
+    const resolved = await validateDirectory(parent, { writable: true, plannedDirectories });
+    if (resolved.missing && !willCreateDirectory(resolved.realPath, plannedDirectories)) throw resolved.missing;
+    return;
+  }
+  if (existing.isDirectory()) throw new Error(`log path is a directory: ${filename}`);
+  if (!existing.isFile()) return access(filename, constants.W_OK);
+  const handle = await open(filename, constants.O_WRONLY | constants.O_APPEND | constants.O_NONBLOCK);
+  await handle.close();
 }
 
 function escapeXml(value) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;").replaceAll("\r", "&#13;");
+}
+
+function unescapeXml(value) {
+  const entities = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+  return value.replace(/\r\n?/g, "\n")
+    .replace(/&(?:#x([0-9A-Fa-f]+)|#(\d+)|(amp|lt|gt|quot|apos));/g, (_entity, hex, decimal, name) =>
+      name ? entities[name] : String.fromCodePoint(hex ? Number.parseInt(hex, 16) : Number(decimal)));
 }
 
 await main().catch((error) => {

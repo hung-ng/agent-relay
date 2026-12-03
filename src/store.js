@@ -22,12 +22,15 @@ import {
 const ADDRESSABLE_MESSAGE_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_REPLY_ID_LENGTH})`;
 const ADDRESSABLE_JOB_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_ID_LENGTH})`;
 const MESSAGE_REPLY_ROUTE_IS_VALID = "(NOT relay_message_type_expects_reply(type) OR relay_addressable_agent_id(sender, CAST(sender AS BLOB)))";
+const HAS_UNTARGETED_CLAIMANT = "target_agent IS NULL AND relay_addressable_agent_id(claimed_by, CAST(claimed_by AS BLOB))";
 const MESSAGE_COLUMNS = "id, conversation_id, sender, recipient, type, payload, status, created_at, delivered_at, acknowledged_at";
 const JOB_COLUMNS = `id, kind, required_capability, requested_by, target_agent, source_host, target_host, payload, status,
-  result, error, attempts, max_attempts, created_at, started_at, completed_at, claimed_by, claim_token`;
+  result, error, attempts, max_attempts, created_at, started_at, completed_at, claimed_by, claim_token, retry_agent`;
 const AGENT_CAPABILITIES = `CASE WHEN ${readableTextSql("capabilities")} THEN capabilities END AS capabilities`;
 const AGENT_COLUMNS = `id, host_id, kind, ${AGENT_CAPABILITIES},
   CASE WHEN ${readableTextSql("metadata")} THEN metadata END AS metadata, status, last_seen, created_at`;
+const DATABASE_BUSY_TIMEOUT_MS = 5_000;
+const WAL_STARTUP_RETRY_MS = 20;
 const now = () => new Date().toISOString();
 const staleAgentCutoff = (maxAgeMs = 45_000) => new Date(Date.now() - maxAgeMs).toISOString();
 
@@ -58,13 +61,36 @@ function effectiveAgentStatus(agent, cutoff) {
   return agent.status === "online" && agent.last_seen < cutoff ? "offline" : agent.status;
 }
 
+function openStoreDatabase(filename) {
+  const db = new DatabaseSync(sqliteFilename(filename));
+  try {
+    if (filename !== ":memory:") chmodSync(filename, 0o600);
+    // SQLite can skip its busy handler when WAL promotion needs to upgrade a lock.
+    db.exec("PRAGMA busy_timeout = 0;");
+    const deadline = performance.now() + DATABASE_BUSY_TIMEOUT_MS;
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    for (;;) {
+      try {
+        db.exec("PRAGMA journal_mode = WAL;");
+        break;
+      } catch (error) {
+        const code = error.errcode & 0xff;
+        const remaining = deadline - performance.now();
+        if (error.code !== "ERR_SQLITE_ERROR" || (code !== 5 && code !== 6) || remaining <= 0) throw error;
+        Atomics.wait(sleeper, 0, 0, Math.min(remaining, WAL_STARTUP_RETRY_MS));
+      }
+    }
+    db.exec(`PRAGMA busy_timeout = ${DATABASE_BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON;`);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
 export class Store {
   constructor(filename = "./data/agent-relay.db") {
-    this.db = new DatabaseSync(sqliteFilename(filename));
-    if (filename !== ":memory:") chmodSync(filename, 0o600);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.db = openStoreDatabase(filename);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS agents (
         id TEXT PRIMARY KEY,
@@ -108,7 +134,8 @@ export class Store {
         started_at TEXT,
         completed_at TEXT,
         claimed_by TEXT,
-        claim_token TEXT
+        claim_token TEXT,
+        retry_agent TEXT
       );
 
       CREATE INDEX IF NOT EXISTS messages_recipient_status
@@ -122,19 +149,19 @@ export class Store {
       CREATE INDEX IF NOT EXISTS agents_host
         ON agents(host_id, status);
     `);
-    const jobColumns = this.db.prepare("PRAGMA table_info(jobs)").all();
-    if (!jobColumns.some((column) => column.name === "required_capability")) {
-      this.db.exec("ALTER TABLE jobs ADD COLUMN required_capability TEXT");
-    }
-    if (!jobColumns.some((column) => column.name === "attempts")) {
-      this.db.exec("ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
-    }
-    if (!jobColumns.some((column) => column.name === "max_attempts")) {
-      this.db.exec("ALTER TABLE jobs ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 3");
-    }
-    if (!jobColumns.some((column) => column.name === "claim_token")) {
-      this.db.exec("ALTER TABLE jobs ADD COLUMN claim_token TEXT");
-    }
+    migrateJobColumns(this.db);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS jobs_retry_agent_created ON jobs(retry_agent, created_at)
+      WHERE target_agent IS NULL AND status = 'queued' AND retry_agent IS NOT NULL;
+
+      -- Clear the hint even when an older coordinator takes the job out of the queue.
+      CREATE TRIGGER IF NOT EXISTS jobs_clear_retry_agent_after_queue
+      AFTER UPDATE OF status ON jobs
+      WHEN OLD.status = 'queued' AND NEW.status <> 'queued' AND NEW.retry_agent IS NOT NULL
+      BEGIN
+        UPDATE jobs SET retry_agent = NULL WHERE id = NEW.id;
+      END;
+    `);
     const { encoding } = this.db.prepare("PRAGMA encoding").get();
     const decoder = new TextDecoder(encoding, { fatal: true, ignoreBOM: true });
     const addressable = (id, bytes, validate, limit) => {
@@ -193,8 +220,7 @@ export class Store {
         SELECT id, conversation_id, sender, recipient, type, payload, status, created_at, delivered_at, acknowledged_at
         FROM messages
       ), EXISTS (
-        SELECT id, kind, required_capability, requested_by, target_agent, source_host, target_host, payload, status,
-               result, error, attempts, max_attempts, created_at, started_at, completed_at, claimed_by, claim_token
+        SELECT ${JOB_COLUMNS}
         FROM jobs
       )
     `).get();
@@ -285,6 +311,7 @@ export class Store {
       SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
           error = 'worker went offline before completing the job',
           completed_at = CASE WHEN attempts >= max_attempts THEN ? ELSE NULL END,
+          retry_agent = CASE WHEN attempts < max_attempts AND ${HAS_UNTARGETED_CLAIMANT} THEN claimed_by END,
           started_at = NULL, claimed_by = NULL, claim_token = NULL
       WHERE status = 'running' AND COALESCE(claimed_by, target_agent) IN (SELECT id FROM agents WHERE status = 'offline')
       RETURNING *, CAST(created_at AS TEXT) AS recovery_order,
@@ -411,6 +438,7 @@ export class Store {
       scopes: [
         "target_agent = :agentId AND status = 'queued'",
         "target_agent = :agentId AND status = 'running'",
+        "target_agent IS NULL AND status = 'queued' AND retry_agent = :agentId",
         "target_agent IS NULL AND status = 'running' AND claimed_by = :agentId"
       ],
       filters: `AND ${ADDRESSABLE_JOB_ID} ${jobSupportFilter} ${jobPayloadFilter} ${jobResultFilter}`,
@@ -544,7 +572,9 @@ export class Store {
         `).run(error, timestamp, ...claim);
       } else {
         this.db.prepare(`
-          UPDATE jobs SET status = 'queued', error = ?, completed_at = NULL, started_at = NULL, claimed_by = NULL, claim_token = NULL
+          UPDATE jobs
+          SET status = 'queued', error = ?, completed_at = NULL, started_at = NULL, claimed_by = NULL, claim_token = NULL,
+              retry_agent = CASE WHEN ${HAS_UNTARGETED_CLAIMANT} THEN claimed_by END
           WHERE id = ? AND status = 'running' AND claim_token IS ? AND claimed_by IS ? AND attempts = ?
         `).run(error, ...claim);
       }
@@ -612,8 +642,33 @@ export class Store {
       started_at: row.started_at,
       completed_at: row.completed_at,
       claimed_by: row.claimed_by,
-      claim_token: row.claim_token
+      claim_token: row.claim_token,
+      ...(row.status === "queued" && row.target_agent === null && row.retry_agent ? { retry_agent: row.retry_agent } : {})
     };
+  }
+}
+
+function migrateJobColumns(db) {
+  const migrations = {
+    required_capability: "TEXT",
+    attempts: "INTEGER NOT NULL DEFAULT 0",
+    max_attempts: "INTEGER NOT NULL DEFAULT 3",
+    claim_token: "TEXT",
+    retry_agent: "TEXT"
+  };
+  const readColumns = () => new Set(db.prepare("PRAGMA table_info(jobs)").all().map(({ name }) => name));
+  const current = readColumns();
+  if (Object.keys(migrations).every((name) => current.has(name))) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const columns = readColumns();
+    for (const [name, definition] of Object.entries(migrations)) {
+      if (!columns.has(name)) db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
   }
 }
 

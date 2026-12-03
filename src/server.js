@@ -259,7 +259,9 @@ export function createServer({
 
   function publishJobEvent(job) {
     const event = job.status === "queued" ? "job.created" : `job.${job.status}`;
-    for (const agentId of new Set([job.target_agent, job.requested_by, job.claimed_by].filter(Boolean))) publish(agentId, event, job);
+    for (const agentId of new Set([job.target_agent, job.requested_by, job.claimed_by, job.retry_agent].filter(Boolean))) {
+      publish(agentId, event, job);
+    }
   }
 
   function openEvents(agentId, request, response, { compact }) {
@@ -296,9 +298,9 @@ function eventFrame(event, data) {
 }
 
 function compactEventData(event, data) {
-  const { id, recipient, target_agent, status, attempts } = data;
+  const { id, recipient, target_agent, status, attempts, retry_agent } = data;
   if (event === "message.created") return { id, recipient };
-  if (event.startsWith("job.")) return { id, target_agent, status, attempts };
+  if (event.startsWith("job.")) return { id, target_agent, status, attempts, retry_agent };
   return data;
 }
 

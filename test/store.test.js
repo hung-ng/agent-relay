@@ -176,13 +176,44 @@ test("opening an older database migrates claims without losing a running job", a
   const original = new Store(filename);
   const created = original.createJob({ kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "inspect" } });
   original.claimJob(created.id, "worker", { withToken: false });
-  original.db.exec("ALTER TABLE jobs DROP COLUMN claim_token");
+  const legacy = original.createJob({ kind: "agent.task", requestedBy: "operator" });
+  original.claimJob(legacy.id, "worker", { withToken: false });
+  original.db.exec(`
+    DROP TRIGGER jobs_clear_retry_agent_after_queue;
+    DROP INDEX jobs_retry_agent_created;
+    ALTER TABLE jobs DROP COLUMN retry_agent;
+    ALTER TABLE jobs DROP COLUMN claim_token;
+  `);
   original.close();
   const migrated = new Store(filename);
   t.after(() => migrated.close());
   assert.equal(migrated.getJob(created.id).status, "running");
   assert.equal(migrated.getJob(created.id).claim_token, null);
   assert.equal(migrated.completeJobBy(created.id, { ok: true }, "worker").status, "completed");
+  assert.equal(migrated.failJobBy(legacy.id, "retry me", "worker").retry_agent, "worker");
+  assert.deepEqual(migrated.getPendingWork("worker", 1, { idsOnly: true }).jobs, [{ id: legacy.id }]);
+});
+
+test("the database clears retry hints when an older coordinator claims a job", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const { id } = store.createJob({ kind: "agent.task", requestedBy: "operator" });
+  const first = store.claimJob(id, "first");
+  assert.equal(store.failJobBy(id, "retry", "first", first.claim_token).retry_agent, "first");
+
+  // The previous schema's claim and requeue statements leave the new column untouched.
+  store.db.prepare(`
+    UPDATE jobs SET status = 'running', claimed_by = 'other', attempts = attempts + 1, claim_token = 'other-claim'
+    WHERE id = ? AND status = 'queued'
+  `).run(id);
+  store.db.prepare(`
+    UPDATE jobs SET status = 'queued', claimed_by = NULL, claim_token = NULL
+    WHERE id = ? AND status = 'running'
+  `).run(id);
+
+  assert.equal(store.getJob(id).retry_agent, undefined);
+  assert.deepEqual(store.getPendingWork("first").jobs, []);
+  assert.equal(store.claimJob(id, "other").attempts, 3);
 });
 
 test("claim checks remain atomic when another database connection retries a job", async (t) => {

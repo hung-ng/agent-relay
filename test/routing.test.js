@@ -261,19 +261,34 @@ test("untargeted jobs replay for their claimant and recover when the claimant go
   });
 
   await t.test("stale claims requeue or fail according to the attempt limit", async () => {
+    const expired = app.store.getJob("retry");
     t.mock.timers.tick(45_001);
     const heartbeat = await jsonRequest(app, "POST", "/v1/agents/online/heartbeat", undefined, { "x-agent-id": "online" });
     assert.equal(heartbeat.response.status, 200);
     assert.deepEqual(app.store.refreshStaleJobs().map(({ id, status }) => [id, status]).sort(), [
       ["exhausted", "failed"], ["retry", "queued"]
     ]);
-    assert.deepEqual(await pending("expiring"), []);
+    assert.deepEqual(await pending("expiring"), ["retry"]);
     assert.deepEqual(await pending("online"), ["active"]);
+    const queued = app.store.getJob("retry");
+    assert.equal(queued.retry_agent, "expiring");
+    assert.equal(queued.claimed_by, null);
+    assert.equal(queued.claim_token, null);
+    assert.equal(queued.target_agent, null);
+    assert.equal(app.store.getJob("exhausted").retry_agent, undefined);
+    const formerClaimant = { "x-agent-id": "expiring" };
+    assert.equal((await jsonRequest(app, "POST", "/v1/jobs/retry/cancel", {}, formerClaimant)).response.status, 403);
+    assert.equal((await jsonRequest(app, "POST", "/v1/jobs/retry/complete", {
+      claim_token: expired.claim_token, result: { stale: true }
+    }, formerClaimant)).response.status, 403);
     const retry = await jsonRequest(app, "POST", "/v1/jobs/retry/claim", {
       agent_id: "online", claim_token_version: 1
     }, { "x-agent-id": "online" });
     assert.equal(retry.response.status, 200);
     assert.equal(retry.value.job.attempts, 2);
+    assert.notEqual(retry.value.job.claim_token, expired.claim_token);
+    assert.equal(retry.value.job.retry_agent, undefined);
+    assert.deepEqual(await pending("expiring"), []);
   });
 });
 

@@ -125,6 +125,8 @@ Jobs require a capability. The HTTP API uses `kind` as the capability by default
 
 Jobs retry up to three times by default. Set `max_attempts` from 1 to 10 when creating a job. A job returns to `queued` after a failed attempt or when its worker goes offline, and becomes `failed` after the final attempt, which gives callers a dead-letter state to inspect.
 
+When an older job has no target, the relay keeps the retry in the last claimant's pending work. Another eligible worker can still claim it by ID.
+
 Workers can report a permanent failure with `retryable: false` on the failure endpoint. The job then becomes `failed` immediately. Current workers use this when the relay rejects a result that cannot be delivered, so completed work does not run repeatedly because its report is too large.
 
 Execution can repeat after a disconnect or retry. Tasks with side effects must tolerate repeated execution. Reusing a creation ID prevents duplicate records, but does not guarantee a task runs only once.
