@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { access, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createServer } from "../src/server.js";
 import { Store } from "../src/store.js";
 import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
@@ -330,6 +331,43 @@ test("monitor can authenticate with the rendered token environment", async () =>
   await rm(root, { recursive: true, force: true });
 });
 
+test("monitor updates health state when its log cannot be written", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-log-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logFile = path.join(root, "monitor.log");
+  const stateFile = path.join(root, "monitor-state.json");
+  await mkdir(logFile);
+  let healthy = true;
+  const options = {
+    baseUrl: "http://relay",
+    tokenFile: path.join(root, "missing.token"),
+    logFile,
+    stateFile,
+    expectedAgentId: "probe@test",
+    expectedCapability: "network.probe",
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname === "/v1/agents") {
+        return Response.json({ agents: [{ id: "probe@test", status: "online", capabilities: ["network.probe"] }] });
+      }
+      return Response.json({ ok: healthy, service: "agent-relay" });
+    }
+  };
+
+  await assert.rejects(runMonitor(options), { code: "EISDIR" });
+  assert.equal(JSON.parse(await readFile(stateFile, "utf8")).status, "ok");
+
+  healthy = false;
+  await assert.rejects(runMonitor(options), (error) => {
+    assert.ok(error instanceof AggregateError);
+    assert.match(error.message, /relay health check did not report success/);
+    assert.match(error.message, /EISDIR/);
+    return true;
+  });
+  const state = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.equal(state.status, "error");
+  assert.equal(state.error, "relay health check did not report success");
+});
+
 test("monitor aborts remaining requests after a failed check", async () => {
   let aborted = 0;
   await assert.rejects(checkRelay({
@@ -403,4 +441,56 @@ test("requeues a running job when its worker goes offline", () => {
   assert.ok(failed.completed_at);
   assert.equal(failed.claimed_by, null);
   store.close();
+});
+
+test("scheduled stale maintenance retries after a database write lock", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-stale-lock-"));
+  const dbPath = path.join(root, "agent-relay.db");
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 0, 1) });
+  const app = createServer({ dbPath, token: "", previousToken: "" });
+  const otherWriter = new DatabaseSync(dbPath);
+  t.after(async () => {
+    otherWriter.close();
+    app.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  app.store.db.exec("PRAGMA busy_timeout = 0");
+  app.store.registerAgent({ id: "worker", hostId: "host" });
+  const job = app.store.createJob({ kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  app.store.claimJob(job.id, "worker");
+  otherWriter.exec("BEGIN IMMEDIATE");
+
+  t.mock.timers.tick(60_000);
+  assert.equal(app.store.getAgent("worker").status, "online");
+  assert.equal(app.store.getJob(job.id).status, "running");
+
+  otherWriter.exec("ROLLBACK");
+  t.mock.timers.tick(15_000);
+  assert.equal(app.store.getAgent("worker").status, "offline");
+  assert.equal(app.store.getJob(job.id).status, "queued");
+});
+
+test("scheduled stale maintenance surfaces other database failures", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+  t.after(() => app.close());
+  app.store.db.exec("DROP TABLE agents");
+
+  assert.throws(() => t.mock.timers.tick(15_000), /no such table: agents/);
+});
+
+test("initial stale maintenance failures close the store before starting the timer", (t) => {
+  const busy = Object.assign(new Error("database is locked"), { code: "ERR_SQLITE_ERROR", errcode: 5 });
+  const close = t.mock.method(Store.prototype, "close");
+  const interval = t.mock.method(globalThis, "setInterval", () => null);
+  let openedStore;
+  t.mock.method(Store.prototype, "markStale", function () {
+    openedStore = this;
+    throw busy;
+  });
+  t.after(() => { if (openedStore && close.mock.callCount() === 0) openedStore.close(); });
+
+  assert.throws(() => createServer({ dbPath: ":memory:", token: "", previousToken: "" }), (error) => error === busy);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(interval.mock.callCount(), 0);
 });

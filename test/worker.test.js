@@ -180,15 +180,14 @@ test("the event reader handles cancellation while a job is still running", async
 test("the event reader accepts split UTF-8, CRLF, and multiline data", async () => {
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
   const received = [];
-  worker.handleMessage = async (message) => received.push(message);
+  worker.handleEvent = (event) => received.push(event);
   const bytes = new TextEncoder().encode('event: message.created\r\ndata: {"id":"message","recipient":"worker",\r\ndata: "payload":{"body":"€"}}\r\n\r\n');
   const stream = new ReadableStream({ start(controller) {
     for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
     controller.close();
   } });
   await worker.consumeEvents(stream);
-  await worker.drainPromise;
-  assert.deepEqual(received, [{ id: "message", recipient: "worker", payload: { body: "€" } }]);
+  assert.deepEqual(received, [{ event: "message.created", data: { id: "message", recipient: "worker", payload: { body: "€" } } }]);
 });
 
 test("the event reader rejects an unbounded partial event", async () => {
@@ -294,6 +293,30 @@ test("a delayed creation event cannot abort an already claimed job", () => {
   worker.handleEvent({ event: "job.created", data: { id: "job", target_agent: "worker", status: "queued", attempts: 0 } });
   assert.equal(controller.signal.aborted, false);
   assert.equal(worker.pendingWork.size, 0);
+});
+
+test("the worker queues only IDs from live events", async (t) => {
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+  let release;
+  const active = new Promise((resolve) => { release = resolve; });
+  t.after(async () => { release(); await worker.stop(); });
+  const consumed = [];
+  worker.handleJob = async (job) => {
+    if (job.id === "active") await active;
+    else consumed.push(job);
+  };
+  worker.handleMessage = async (message) => { consumed.push(message); };
+  worker.enqueueWork("job", { id: "active" });
+
+  const largeText = "x".repeat(800_000);
+  worker.handleEvent({ event: "job.created", data: { id: "job", target_agent: "worker", payload: { prompt: largeText } } });
+  worker.handleEvent({ event: "message.created", data: { id: "message", recipient: "worker", payload: { body: largeText } } });
+
+  assert.equal(worker.pendingWork.size, 2);
+  release();
+  await worker.drainPromise;
+  assert.deepEqual(consumed.map(({ id }) => id), ["job", "message"]);
+  assert.deepEqual(consumed.map(Object.keys), [["id"], ["id"]]);
 });
 
 test("heartbeat catches cancellation missed by the event stream", async () => {

@@ -233,10 +233,11 @@ export class Worker {
   }
 
   enqueueWork(type, item) {
-    if (this.stopped || !item?.id) return;
-    if (type === "message" && this.activeMessages.has(item.id)) return;
-    if (type === "job" && this.activeJobs.has(item.id) && !this.jobControllers.get(item.id)?.controller.signal.aborted) return;
-    this.pendingWork.set(`${type}:${item.id}`, { type, item });
+    const id = item?.id;
+    if (this.stopped || !id) return;
+    if (type === "message" && this.activeMessages.has(id)) return;
+    if (type === "job" && this.activeJobs.has(id) && !this.jobControllers.get(id)?.controller.signal.aborted) return;
+    this.pendingWork.set(`${type}:${id}`, { type, item: { id } });
     this.startDrain();
   }
 

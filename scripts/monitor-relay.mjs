@@ -47,21 +47,32 @@ export async function runMonitor({
 } = {}) {
   const resolvedToken = token || await readFile(tokenFile, "utf8").then((value) => value.trim()).catch(() => "");
   const checkedAt = new Date().toISOString();
+  const errors = [];
+  let result;
+  let event;
   try {
-    const result = await checkRelay({ baseUrl, token: resolvedToken, expectedAgentId, expectedCapability, fetchImpl, timeoutMs });
-    await record({ logFile, stateFile, event: { checked_at: checkedAt, status: "ok", agent: result.agent } });
-    return result;
+    result = await checkRelay({ baseUrl, token: resolvedToken, expectedAgentId, expectedCapability, fetchImpl, timeoutMs });
+    event = { checked_at: checkedAt, status: "ok", agent: result.agent };
   } catch (error) {
-    await record({ logFile, stateFile, event: { checked_at: checkedAt, status: "error", error: error.message } });
-    throw error;
+    errors.push(error);
+    event = { checked_at: checkedAt, status: "error", error: error.message };
   }
+
+  const writes = await Promise.allSettled([
+    appendLog(logFile, event),
+    writePrivateFile(stateFile, `${JSON.stringify(event, null, 2)}\n`)
+  ]);
+  for (const write of writes) {
+    if (write.status === "rejected") errors.push(write.reason);
+  }
+  if (errors.length > 1) throw new AggregateError(errors, errors.map(({ message }) => message).join("\n"));
+  if (errors.length === 1) throw errors[0];
+  return result;
 }
 
-async function record({ logFile, stateFile, event }) {
+async function appendLog(logFile, event) {
   await mkdir(path.dirname(logFile), { recursive: true, mode: 0o700 });
-  await mkdir(path.dirname(stateFile), { recursive: true, mode: 0o700 });
   await appendFile(logFile, `${JSON.stringify(event)}\n`, { mode: 0o600 });
-  await writePrivateFile(stateFile, `${JSON.stringify(event, null, 2)}\n`);
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

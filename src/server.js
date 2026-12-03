@@ -8,6 +8,8 @@ import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
 
 const MAX_EVENT_QUEUE_BYTES = 2_097_152;
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
 
 export function createServer({
   dbPath = "./data/agent-relay.db",
@@ -22,7 +24,6 @@ export function createServer({
     store.markStale();
     for (const job of store.requeueStaleJobs()) publishJobEvent(job);
   };
-  const staleTimer = setInterval(refreshStaleWork, 15000);
   let closed = false;
 
   const publish = (agentId, event, data) => {
@@ -201,6 +202,23 @@ export function createServer({
     }
   });
 
+  try {
+    refreshStaleWork();
+  } catch (error) {
+    store.close();
+    throw error;
+  }
+  const staleTimer = setInterval(() => {
+    try {
+      refreshStaleWork();
+    } catch (error) {
+      if (error?.code !== "ERR_SQLITE_ERROR") throw error;
+      // Extended SQLite result codes put the primary code in the low byte.
+      const code = error.errcode & 0xff;
+      if (code !== SQLITE_BUSY && code !== SQLITE_LOCKED) throw error;
+    }
+  }, 15000);
+
   const close = () => {
     if (closed) return;
     closed = true;
@@ -214,7 +232,6 @@ export function createServer({
     if (server.listening) server.close();
   };
 
-  refreshStaleWork();
   return { server, store, close };
 
   function publishJobEvent(job) {
