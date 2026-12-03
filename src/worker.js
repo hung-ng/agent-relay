@@ -76,7 +76,7 @@ export class Worker {
         return;
       } catch (error) {
         if (this.stopped) return;
-        if (!isRetryableRelayError(error)) throw error;
+        if (!isRetryableRelayError(error) && error?.code !== "EINVALIDJSON") throw error;
         const waitMs = Math.max(backoffMs, this.registrationCooldownMs);
         this.logger.error(`agent-relay retrying registration in ${waitMs} ms after ${error.message}`);
         await timers.setTimeout(waitMs, null, { signal: this.abortController.signal }).catch((error) => {
@@ -110,7 +110,7 @@ export class Worker {
           await timers.setTimeout(remaining, null, { signal: this.abortController.signal });
         }
         try {
-          await this.request("/v1/agents/register", {
+          const response = await this.request("/v1/agents/register", {
             method: "POST",
             timeoutMs,
             body: {
@@ -120,6 +120,10 @@ export class Worker {
               capabilities: this.capabilities
             }
           });
+          const agent = response?.agent;
+          if (!agent || agent.id !== this.agentId || agent.host_id !== this.hostId) {
+            throw Object.assign(new Error("relay did not confirm worker registration"), { code: "EINVALIDJSON" });
+          }
         } catch (error) {
           if (isRetryableRelayError(error) && error.retryAfterMs > 0) {
             this.registrationRetryAt = performance.now() + Math.min(error.retryAfterMs, MAX_WORKER_RETRY_AFTER_MS);
@@ -240,6 +244,9 @@ export class Worker {
   }
 
   async connectEvents({ registered = false } = {}) {
+    const logReplayError = (error) => {
+      if (!this.stopped) this.logger.error(`agent-relay pending replay failed: ${error.message}`);
+    };
     while (!this.stopped) {
       let response;
       let connectTimer;
@@ -265,9 +272,7 @@ export class Worker {
           throw new Error(`event stream failed: ${response.status}`);
         }
         streamOpenedAt = performance.now();
-        this.replayPending().catch((error) => {
-          if (!this.stopped) this.logger.error(`agent-relay pending replay failed: ${error.message}`);
-        });
+        this.replayAfterConnecting().catch(logReplayError);
         await this.consumeEvents(response.body);
         if (!this.stopped) throw new Error("event stream closed");
       } catch (error) {
@@ -285,10 +290,17 @@ export class Worker {
         }
       }
       if (this.stopped) break;
+      if (connectController && streamOpenedAt === undefined) this.replayPending().catch(logReplayError);
       const waitMs = Math.max(this.reconnectDelayMs, this.registrationCooldownMs, Math.ceil(eventRetryAt - performance.now()));
       await timers.setTimeout(waitMs, null, { signal: this.abortController.signal }).catch(() => {});
       this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
     }
+  }
+
+  async replayAfterConnecting() {
+    // A read started before subscription may have missed work created before live events resumed.
+    if (this.replayPromise) await this.replayPromise.catch(() => {});
+    return this.replayPending();
   }
 
   async consumeEvents(body) {

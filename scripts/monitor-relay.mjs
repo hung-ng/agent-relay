@@ -57,7 +57,7 @@ export async function runMonitor({
   fetchImpl = fetch,
   timeoutMs = 10_000
 } = {}) {
-  const resolvedToken = token || await readFile(tokenFile, "utf8").then((value) => value.trim()).catch(() => "");
+  const resolvedToken = token || await readTokenFile(tokenFile).catch(() => "");
   const check = await reserveCheck(stateFile).catch((error) => ({ checkedAt: new Date().toISOString(), error }));
   const checkFields = { checked_at: check.checkedAt, check_sequence: check.sequence };
   const errors = [];
@@ -81,6 +81,15 @@ export async function runMonitor({
   if (errors.length > 1) throw new AggregateError(errors, errors.map(({ message }) => message).join("\n"));
   if (errors.length === 1) throw errors[0];
   return result;
+}
+
+async function readTokenFile(filename) {
+  // A fallback path can point to a pipe with no writer.
+  const handle = await open(filename, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!(await handle.stat()).isFile()) return "";
+    return (await handle.readFile("utf8")).trim();
+  } finally { await handle.close(); }
 }
 
 async function reserveCheck(stateFile) {

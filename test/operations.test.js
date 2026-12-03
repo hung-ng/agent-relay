@@ -936,6 +936,63 @@ test("monitor can authenticate with the rendered token environment", async () =>
   await rm(root, { recursive: true, force: true });
 });
 
+test("monitor records a result when its fallback token pipe has no writer", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-input-pipe-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pipe = path.join(root, "fallback.pipe");
+  const tokenFile = path.join(root, "monitor.token");
+  const stateFile = path.join(root, "monitor-state.json");
+  const logFile = path.join(root, "monitor.log");
+  const fifo = spawnSync("mkfifo", [pipe], { encoding: "utf8", timeout: 5000 });
+  assert.ifError(fifo.error);
+  assert.equal(fifo.status, 0, fifo.stderr);
+  await symlink(pipe, tokenFile);
+
+  const preload = `
+globalThis.fetch = async (url, { headers }) => {
+  if (headers.authorization !== "Bearer fixture-token") {
+    return Response.json({ error: "fixture authentication required" }, { status: 401 });
+  }
+  return new URL(url).pathname === "/v1/agents"
+    ? Response.json({ agents: [{ id: "probe@test", status: "online", capabilities: ["network.probe"] }] })
+    : Response.json({ ok: true, service: "agent-relay" });
+};
+`;
+  const script = fileURLToPath(new URL("../scripts/monitor-relay.mjs", import.meta.url));
+  const monitor = () => spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script], {
+    encoding: "utf8", timeout: 3000,
+    env: {
+      ...process.env,
+      AGENT_RELAY_TOKEN: "",
+      AGENT_RELAY_TOKEN_FILE: tokenFile,
+      AGENT_RELAY_MONITOR_URL: "http://relay",
+      AGENT_RELAY_MONITOR_AGENT_ID: "probe@test",
+      AGENT_RELAY_MONITOR_CAPABILITY: "network.probe",
+      AGENT_RELAY_MONITOR_LOG: logFile,
+      AGENT_RELAY_MONITOR_STATE: stateFile
+    }
+  });
+  const blocked = monitor();
+  assert.ifError(blocked.error);
+  assert.equal(blocked.status, 1, blocked.stderr);
+  const failedState = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.equal(failedState.status, "error");
+  assert.equal(failedState.error, "fixture authentication required");
+
+  const regular = path.join(root, "fallback.txt");
+  await writeFile(regular, "fixture-token\n", { mode: 0o600 });
+  await rm(tokenFile);
+  await symlink(regular, tokenFile);
+  const recovered = monitor();
+  assert.ifError(recovered.error);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  const recoveredState = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.equal(recoveredState.status, "ok");
+  assert.equal(recoveredState.check_sequence, failedState.check_sequence + 1);
+  const log = (await readFile(logFile, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(log.map(({ status }) => status), ["error", "ok"]);
+});
+
 test("monitor updates health state when its log cannot be written", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-log-"));
   t.after(() => rm(root, { recursive: true, force: true }));

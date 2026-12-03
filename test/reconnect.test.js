@@ -150,6 +150,51 @@ test("worker startup retries registration and replays work when the relay recove
   assert.equal(requests.filter(({ path }) => path.endsWith("/heartbeat")).length, 1);
 });
 
+test("worker startup retries an unconfirmed registration before listening for work", async (t) => {
+  const start = Date.UTC(2026, 9, 23);
+  enableRegistrationTimers(t, start);
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  const requests = mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  const unconfirmed = [
+    Response.json({}),
+    Response.json({ agent: { id: "elsewhere", host_id: "host" } }),
+    Response.json({ agent: { id: "worker", host_id: "elsewhere" } }),
+    new Response("<html>relay starting</html>")
+  ];
+  const registrations = [];
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname === "/v1/agents/register") {
+      registrations.push(performance.now());
+      if (unconfirmed.length > 0) return unconfirmed.shift();
+    }
+    return relayFetch(url, options);
+  });
+  worker.runAgentTask = async ({ prompt }) => ({ stdout: prompt });
+  const job = app.store.createJob({
+    id: "waiting", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "recover" }
+  });
+
+  const starting = worker.start();
+  starting.catch(() => {});
+  await nextTurn();
+  await advanceTime(t, 14_999);
+  assert.deepEqual(registrations, [0, 1000, 3000, 7000]);
+  assert.equal(requests.filter(({ path }) => path === "/v1/events").length, 0);
+  assert.equal(app.store.getAgent("worker"), null);
+
+  await advanceTime(t, 1);
+  await starting;
+  await worker.drainPromise;
+  assert.deepEqual(registrations, [0, 1000, 3000, 7000, 15_000]);
+  assert.equal(app.store.getJob(job.id).status, "completed");
+});
+
 test("stop interrupts startup registration backoff", { timeout: 2000 }, async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", logger: { error() {} } });
@@ -294,6 +339,70 @@ test("event reconnect honors Retry-After and releases the failed response before
   }
 });
 
+test("a worker replays durable jobs when the first event connection is refused", async (t) => {
+  const start = Date.UTC(2026, 9, 23);
+  enableRegistrationTimers(t, start);
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  const requests = mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname === "/v1/events") return new Response(null, { status: 405 });
+    return relayFetch(url, options);
+  });
+  worker.runAgentTask = async ({ prompt }) => ({ stdout: prompt });
+  const job = app.store.createJob({
+    id: "pending", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "recover" }
+  });
+
+  await worker.start();
+  await nextTurn();
+  await worker.drainPromise;
+
+  assert.equal(app.store.getJob(job.id).status, "completed");
+  assert.equal(requests.filter(({ path }) => path === "/v1/pending").length, 1);
+  assert.equal(requests.filter(({ path }) => path.endsWith("/heartbeat")).length, 0);
+});
+
+test("reconnection refreshes pending work after a pre-connection read finishes", async (t) => {
+  const start = Date.UTC(2026, 9, 23);
+  enableRegistrationTimers(t, start);
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  let pendingReads = 0;
+  const requests = mockTransport(t, app, (route) => route === "/v1/pending" && ++pendingReads === 1 ? 3000 : 0);
+  const relayFetch = globalThis.fetch;
+  let connections = 0;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname === "/v1/events" && ++connections === 1) return new Response("");
+    return relayFetch(url, options);
+  });
+  worker.runAgentTask = async ({ prompt }) => ({ stdout: prompt });
+
+  await worker.start();
+  await nextTurn();
+  assert.equal(pendingReads, 1);
+  const job = app.store.createJob({
+    id: "missed", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "recover" }
+  });
+  await advanceTime(t, 1000);
+  assert.equal(connections, 2);
+  assert.equal(pendingReads, 1);
+  await advanceTime(t, 2000);
+  await worker.drainPromise;
+
+  assert.equal(app.store.getJob(job.id).status, "completed");
+  assert.deepEqual(requests.filter(({ path }) => path === "/v1/pending").map(({ time }) => time - start), [0, 3000]);
+});
+
 test("heartbeat registration delays carry over when the event stream disconnects", async (t) => {
   const start = Date.UTC(2026, 9, 23);
   enableRegistrationTimers(t, start);
@@ -348,7 +457,7 @@ test("wall-clock changes do not shorten or extend a registration cooldown", asyn
         if (registrations.length === 1) {
           return Response.json({}, { status: 429, headers: { "Retry-After": "3" } });
         }
-        return Response.json({});
+        return Response.json({ agent: { id: worker.agentId, host_id: worker.hostId } });
       });
 
       await assert.rejects(worker.register(), { status: 429 });
@@ -784,7 +893,9 @@ test("worker replays unfinished work after reconnecting", async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "" });
   t.after(() => app.close());
 
-  await jsonRequest(app, "POST", "/v1/agents/register", { id: "probe@mini", host_id: "mini", kind: "probe", capabilities: ["network.probe"] });
+  const registration = await jsonRequest(app, "POST", "/v1/agents/register", {
+    id: "probe@mini", host_id: "mini", kind: "probe", capabilities: ["network.probe"]
+  });
   const message = await jsonRequest(app, "POST", "/v1/messages", { sender: "claude@book", recipient: "probe@mini", payload: { body: "hello" } });
   const job = await jsonRequest(app, "POST", "/v1/jobs", {
     kind: "network.probe",
@@ -804,7 +915,7 @@ test("worker replays unfinished work after reconnecting", async (t) => {
   const replayedMessages = [];
   const replayedJobs = [];
   worker.request = async (path) => {
-    if (path.startsWith("/v1/agents/")) return { agent: { id: "probe@mini" } };
+    if (path.startsWith("/v1/agents/")) return registration;
     if (path.startsWith("/v1/pending")) return pending;
     throw new Error(`unexpected request: ${path}`);
   };

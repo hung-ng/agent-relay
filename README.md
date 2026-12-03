@@ -26,7 +26,7 @@ For a coordinated credential change, the coordinator can temporarily accept the 
 
 Workers register an agent, keep a heartbeat, listen for jobs, and execute supported work locally.
 
-A worker retries temporary registration failures at startup with increasing delays. Reconnect delays also grow when event streams close repeatedly, and reset after a stream stays open for at least 15 seconds. A server can extend a registration or event reconnect delay up to five minutes with `Retry-After`. Permanent registration errors stop startup and report the error.
+A worker retries temporary registration failures at startup with increasing delays. It starts listening for work after the relay confirms its agent ID and host. Reconnect delays also grow when event streams close repeatedly, and reset after a stream stays open for at least 15 seconds. A server can extend a registration or event reconnect delay up to five minutes with `Retry-After`. Permanent registration errors stop startup and report the error.
 
 ```bash
 # Probe worker on the MacBook
@@ -103,7 +103,7 @@ Workers normally prefix the original ID with `reply:`. For legacy IDs that would
 
 Legacy requests with sender IDs that can no longer receive replies stay in the inbox. Agent workers skip them during replay so newer requests can run.
 
-Workers replay unfinished messages and jobs whenever they connect or reconnect. A message stays replayable until it is acknowledged. A job stays replayable while it is queued or running for that worker, so a disconnect does not lose work that is already in the SQLite store.
+Workers replay unfinished messages and jobs when the event stream connects or reconnects. If the relay accepts registration but the event stream fails to open, the worker also tries pending replay while it waits to reconnect. A message stays replayable until it is acknowledged. A job stays replayable while it is queued or running for that worker, so a disconnect does not lose work that is already in the SQLite store.
 
 Workers request compact live events with `compact=1` on `/v1/events`. Those events carry record IDs and routing fields. Clients that omit the parameter receive full records in their events.
 
