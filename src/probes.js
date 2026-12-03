@@ -90,6 +90,7 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
   }
   switch (check.type) {
     case "dns": {
+      if (typeof check.name !== "string" || !check.name.trim()) throw new Error("dns probe name must be a non-empty string");
       const addresses = await timeoutPromise(dns.lookup(check.name, { all: true }), timeoutMs, null, signal);
       return detailBytes > 0 ? { type: "dns", name: check.name, addresses } : null;
     }
@@ -98,9 +99,11 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
       return detailBytes > 0 ? { type: "tcp", host: check.host, port: check.port } : null;
     }
     case "http": {
+      const url = new URL(check.url);
+      if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("http probe URL must use HTTP or HTTPS");
       const controller = new AbortController();
       const response = await timeoutPromise(
-        fetch(check.url, { redirect: "manual", signal: controller.signal }),
+        fetch(url, { redirect: "manual", signal: controller.signal }),
         timeoutMs,
         () => controller.abort(),
         signal

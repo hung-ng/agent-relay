@@ -422,6 +422,35 @@ test("the CLI reuses --id after its worker goes offline and preserves the prompt
   assert.match(smoke.stdout, /\/v1\/agents:/);
 });
 
+test("the smoke check fails on invalid relay payloads despite HTTP 200", async (t) => {
+  for (const [route, payload, error] of [
+    ["/healthz", { ok: false, service: "agent-relay" }, /relay health check did not report success/],
+    ["/readyz", { ok: true, service: "other" }, /relay readiness check did not report success/],
+    ["/v1/agents", { agents: "invalid" }, /relay returned an invalid agent list/]
+  ]) {
+    await t.test(route, async () => {
+      const responses = {
+        "/healthz": { ok: true, service: "agent-relay" },
+        "/readyz": { ok: true, service: "agent-relay" },
+        "/v1/agents": { agents: [] },
+        [route]: payload
+      };
+      const stub = `
+        const responses = ${JSON.stringify(responses)};
+        globalThis.fetch = async (url) => Response.json(responses[new URL(url).pathname]);
+        await import("./scripts/smoke.mjs");
+      `;
+      await assert.rejects(
+        runProcess(process.execPath, ["--input-type=module", "-e", stub], {
+          env: { ...process.env, AGENT_RELAY_URL: "http://relay.test", AGENT_RELAY_TOKEN: "" },
+          timeoutMs: 5000
+        }),
+        error
+      );
+    });
+  }
+});
+
 test("large escaped task output fits both job results and message replies", { timeout: 10_000 }, async (t) => {
   const { app, worker, dispatch, request, errors } = await startRelay(t);
   worker.runAgentTask = async () => runProcess(process.execPath, ["-e", `

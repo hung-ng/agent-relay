@@ -2,7 +2,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
-import { requestJson } from "../src/http.js";
+import { assertRelayCheck, requestJson } from "../src/http.js";
 import { writePrivateFile } from "../src/files.js";
 
 export async function checkRelay({
@@ -22,9 +22,9 @@ export async function checkRelay({
       requestJson(`${url}${route}`, { headers, fetchImpl, timeoutMs, signal: controller.signal })
     ));
   } finally { controller.abort(); }
-  if (health?.ok !== true || health.service !== "agent-relay") throw new Error("relay health check did not report success");
-  if (readiness?.ok !== true || readiness.service !== "agent-relay") throw new Error("relay readiness check did not report success");
-  if (!Array.isArray(agents?.agents)) throw new Error("relay returned an invalid agent list");
+  assertRelayCheck("/healthz", health);
+  assertRelayCheck("/readyz", readiness);
+  assertRelayCheck("/v1/agents", agents);
   const agent = agents.agents.find((candidate) => candidate?.id === expectedAgentId);
   if (!agent) throw new Error(`expected agent is missing: ${expectedAgentId}`);
   if (agent.status !== "online") throw new Error(`expected agent is ${agent.status}: ${expectedAgentId}`);

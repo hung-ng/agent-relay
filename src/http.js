@@ -10,6 +10,15 @@ export function sendJson(response, status, payload, extraHeaders = {}) {
   response.end(body);
 }
 
+export function assertRelayCheck(route, body) {
+  if (route === "/v1/agents") {
+    if (!Array.isArray(body?.agents)) throw new Error("relay returned an invalid agent list");
+  } else if (body?.ok !== true || body.service !== "agent-relay") {
+    const check = route === "/healthz" ? "health" : "readiness";
+    throw new Error(`relay ${check} check did not report success`);
+  }
+}
+
 export async function requestJson(
   url,
   { method = "GET", headers = {}, body, fetchImpl = fetch, timeoutMs = 30_000, signal } = {}

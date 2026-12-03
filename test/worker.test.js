@@ -307,6 +307,49 @@ test("cancellation during a claim prevents the task from starting", async () => 
   await worker.handleJob({ id: "job" });
 });
 
+test("a terminal job event frees the queue while a job request is still in flight", async (t) => {
+  for (const [action, event] of [
+    ["claim", "job.cancelled"],
+    ["complete", "job.cancelled"],
+    ["complete", "job.completed"]
+  ]) await t.test(`${action} followed by ${event}`, async (t) => {
+    const errors = [];
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex",
+      logger: { error: (error) => errors.push(error) }
+    });
+    t.after(() => worker.stop());
+    const executions = [];
+    worker.runAgentTask = async ({ prompt }) => { executions.push(prompt); return { stdout: prompt }; };
+    let requestStarted;
+    const started = new Promise((resolve) => { requestStarted = resolve; });
+    t.mock.method(globalThis, "fetch", async (url, { signal }) => {
+      const [, id, route] = new URL(url).pathname.match(/^\/v1\/jobs\/([^/]+)\/([^/]+)$/);
+      if (id === "first" && route === action) {
+        return new Promise((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          requestStarted(signal);
+        });
+      }
+      if (route === "claim") {
+        return Response.json({ job: { id, kind: "agent.task", attempts: 1, claim_token: id, payload: { prompt: id } } });
+      }
+      return Response.json({});
+    });
+
+    worker.enqueueWork("job", { id: "first" });
+    const requestSignal = await started;
+    worker.enqueueWork("job", { id: "second" });
+    worker.handleEvent({ event, data: { id: "first" } });
+    assert.equal(requestSignal.aborted, true);
+    await worker.drainPromise;
+
+    assert.deepEqual(executions, action === "claim" ? ["second"] : ["first", "second"]);
+    assert.equal(worker.jobOutcomes.size, 0);
+    assert.deepEqual(errors, []);
+  });
+});
+
 test("a delayed creation event cannot abort an already claimed job", () => {
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
   const controller = new AbortController();

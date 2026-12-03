@@ -327,7 +327,8 @@ export class Worker {
       try {
         claimed = await this.request(`/v1/jobs/${encodeURIComponent(job.id)}/claim`, {
           method: "POST",
-          body: { agent_id: this.agentId, claim_token_version: 1 }
+          body: { agent_id: this.agentId, claim_token_version: 1 },
+          signal
         });
       } catch (error) {
         if ([404, 409].includes(error.status)) {
@@ -363,19 +364,21 @@ export class Worker {
       if (!signal.aborted) {
         try {
           await this.request(`/v1/jobs/${encodeURIComponent(job.id)}/${outcome.action}`, {
-            method: "POST", body: outcome.body
+            method: "POST", body: outcome.body, signal
           });
         } catch (error) {
-          if (![400, 413, 422].includes(error.status)) throw error;
+          if (signal.aborted || ![400, 413, 422].includes(error.status)) throw error;
           outcome = {
             action: "fail", claimToken: job.claim_token, attempts: job.attempts,
             body: { error: `worker could not deliver its result: HTTP ${error.status}`, retryable: false, claim_token: job.claim_token }
           };
           this.jobOutcomes.set(job.id, outcome);
-          await this.request(`/v1/jobs/${encodeURIComponent(job.id)}/fail`, { method: "POST", body: outcome.body });
+          await this.request(`/v1/jobs/${encodeURIComponent(job.id)}/fail`, { method: "POST", body: outcome.body, signal });
         }
       }
       if (this.jobOutcomes.get(job.id) === outcome) this.jobOutcomes.delete(job.id);
+    } catch (error) {
+      if (!signal.aborted) throw error;
     } finally {
       this.activeJobs.delete(job.id);
       this.jobControllers.delete(job.id);
@@ -398,13 +401,13 @@ export class Worker {
     });
   }
 
-  async request(path, { method = "GET", body, timeoutMs } = {}) {
+  async request(path, { method = "GET", body, timeoutMs, signal = this.abortController.signal } = {}) {
     return requestJson(`${this.serverUrl}${path}`, {
       method,
       headers: { ...this.headers(), ...(body === undefined ? {} : { "content-type": "application/json" }) },
       body,
       timeoutMs,
-      signal: this.abortController.signal
+      signal
     });
   }
 
