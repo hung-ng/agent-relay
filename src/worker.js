@@ -168,7 +168,7 @@ export class Worker {
 
   reconcilePendingWork() {
     if (this.stopped) return Promise.resolve();
-    for (const id of this.messageReplies.keys()) this.enqueueWork("message", { id });
+    for (const id of this.messageReplies.keys()) this.enqueueWork("message", { id }, { fromReplay: true });
     return this.replayPending();
   }
 
@@ -333,8 +333,8 @@ export class Worker {
     const pending = await this.request(
       `/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=${PENDING_BATCH_LIMIT}&ids_only=1&include_job_state=1&supported_jobs_only=1${replyableOnly}`
     );
-    for (const message of pending.messages ?? []) this.enqueueWork("message", message);
-    for (const job of pending.jobs ?? []) this.enqueueWork("job", job);
+    for (const message of pending.messages ?? []) this.enqueueWork("message", message, { fromReplay: true });
+    for (const job of pending.jobs ?? []) this.enqueueWork("job", job, { fromReplay: true });
   }
 
   get repliesToMessages() {
@@ -344,10 +344,6 @@ export class Worker {
   handleEvent({ event, data }) {
     if (!data || typeof data !== "object") return;
     if ((event === "job.created" || event === "job.queued") && data.target_agent === this.agentId) {
-      const active = this.jobControllers.get(data.id);
-      if (active && data.status === "queued" && data.attempts >= active.attempts) active.controller.abort();
-      const outcome = this.jobOutcomes.get(data.id);
-      if (outcome && data.status === "queued" && data.attempts >= outcome.attempts) this.jobOutcomes.delete(data.id);
       this.enqueueWork("job", data);
     }
     if (["job.cancelled", "job.failed", "job.completed"].includes(event)) {
@@ -358,24 +354,44 @@ export class Worker {
     if (event === "message.created" && data.recipient === this.agentId) this.enqueueWork("message", data);
   }
 
-  enqueueWork(type, item) {
+  enqueueWork(type, item, { fromReplay = false } = {}) {
     const id = item?.id;
     if (this.stopped || !id) return;
     if (type === "message" && this.activeMessages.has(id)) return;
-    if (type === "job" && this.activeJobs.has(id)) {
+    if (type === "job") {
       const active = this.jobControllers.get(id);
-      if (!active?.controller.signal.aborted) {
-        if (active?.attempts === Infinity && item.status === "queued" && Number.isSafeInteger(item.attempts)) {
+      if (item.status === "queued" && Number.isSafeInteger(item.attempts) && item.attempts >= 0) {
+        if (active?.attempts === Infinity) {
           active.lastQueuedAttempt = Math.max(active.lastQueuedAttempt, item.attempts);
+        } else if (active && item.attempts >= active.attempts) {
+          active.controller.abort();
         }
+        const outcome = this.jobOutcomes.get(id);
+        if (outcome && item.attempts >= outcome.attempts) this.jobOutcomes.delete(id);
+      }
+      if (this.activeJobs.has(id) && !active?.controller.signal.aborted) {
         if (active?.deliveringOutcome) active.hasPendingHint = true;
         return;
       }
     }
-    // Work beyond the local queue capacity remains available through pending replay.
-    if (this.pendingWork.size >= MAX_PENDING_WORK) return;
-    this.pendingWork.set(`${type}:${id}`, { type, item: { id } });
+    const key = `${type}:${id}`;
+    const waiting = this.pendingWork.get(key);
+    if (waiting) {
+      if (fromReplay) waiting.fromReplay = true;
+      return;
+    }
+    if (this.pendingWork.size >= MAX_PENDING_WORK && (!fromReplay || !this.dropNewestLiveWork())) return;
+    this.pendingWork.set(key, { type, item: { id }, fromReplay });
     this.startDrain();
+  }
+
+  dropNewestLiveWork() {
+    // A newer live notification must not keep older durable work out of a full queue.
+    let newestLiveKey;
+    for (const [key, work] of this.pendingWork) {
+      if (!work.fromReplay) newestLiveKey = key;
+    }
+    return this.pendingWork.delete(newestLiveKey);
   }
 
   startDrain() {

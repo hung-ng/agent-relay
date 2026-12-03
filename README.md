@@ -109,7 +109,7 @@ Workers request compact live events with `compact=1` on `/v1/events`. Those even
 
 Each worker executes one item at a time while continuing to read events. Every 15 seconds it sends a heartbeat and starts any recovery checks that have finished their previous pass. Heartbeat requests time out after ten seconds, allowing the next scheduled request to retry before the coordinator's 45-second stale threshold. Slow claim status reads do not delay pending replay or heartbeat requests. The relay lists IDs for up to 200 pending messages and 200 jobs per pass. Job status and attempt counts let recovery recognize requeues when the live event is missed. The worker fetches each full record when it delivers a message or claims a job. A failed pending read leaves the live event stream open, and later recovery passes retry it. This recovers missed wakeups and drains backlogs larger than one batch. Workers register again after reconnecting or when a heartbeat reports that their registration is missing.
 
-Workers keep up to 400 waiting IDs in memory. Work that exceeds this limit stays in SQLite and is picked up during recovery.
+Workers keep up to 400 waiting IDs in memory. Pending replay can replace a newer live notification when the queue is full. Displaced work stays in SQLite for a later pass.
 
 Workers replay jobs that match the capabilities and kind in their current registration. Incompatible jobs stay in the store without taking up the replay batch. Replay and inbox reads skip records with unreadable stored JSON before applying the limit.
 

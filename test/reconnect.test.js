@@ -813,20 +813,27 @@ test("a burst of live jobs stays bounded and its overflow replays from SQLite", 
   await nextTurn();
   await submit("running");
   await started.promise;
+  const missed = app.store.createJob({
+    id: "missed", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "missed" }
+  });
   const ids = Array.from({ length: 450 }, (_, index) => `burst-${index}`);
   for (const id of ids) await submit(id);
   await nextTurn();
 
   assert.equal(worker.pendingWork.size, 400);
   assert.equal(app.store.getJob(ids.at(-1)).status, "queued");
+  await worker.replayPending();
+  assert.equal(worker.pendingWork.size, 400);
+  assert.equal(worker.pendingWork.has(`job:${missed.id}`), true);
   release.resolve();
   await worker.drainPromise;
   assert.equal(executions.length, 401);
 
   await worker.reconcileWork();
   await worker.drainPromise;
-  assert.deepEqual(new Set(executions), new Set(["running", ...ids]));
-  assert.equal(executions.length, 451);
+  assert.deepEqual(new Set(executions), new Set(["running", "missed", ...ids]));
+  assert.equal(executions.length, 452);
+  assert.equal(app.store.getJob(missed.id).status, "completed");
   assert.ok(ids.every((id) => app.store.getJob(id).status === "completed"));
 });
 
@@ -1534,10 +1541,88 @@ test("pending replay replaces a requeued claim without a live event", async (t) 
   });
 });
 
+test("pending replay replaces an expired active claim during a stalled status read", { timeout: 5000 }, async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { log() {}, error() {} }
+  });
+  const route = "/v1/jobs/expired";
+  const claimRoute = `${route}/claim`;
+  const requests = mockTransport(t, app, (path) => path === route ? Infinity : 0);
+  const releaseClaim = Promise.withResolvers();
+  const releaseReplacement = Promise.withResolvers();
+  t.after(async () => { releaseClaim.resolve(); releaseReplacement.resolve(); await worker.stop(); app.close(); });
+  const replacementClaimed = Promise.withResolvers();
+  const originalStarted = Promise.withResolvers();
+  const replacementStarted = Promise.withResolvers();
+  const request = worker.request.bind(worker);
+  let oldPending;
+  worker.request = async (path, options) => {
+    if (oldPending && path.startsWith("/v1/pending?")) return oldPending;
+    const result = await request(path, options);
+    if (path === claimRoute && result.job.attempts === 2) {
+      replacementClaimed.resolve();
+      await releaseClaim.promise;
+    }
+    return result;
+  };
+  worker.runAgentTask = async ({ prompt }, { signal }) => {
+    if (app.store.getJob("expired").attempts === 1) {
+      originalStarted.resolve(signal);
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      throw signal.reason;
+    }
+    replacementStarted.resolve(signal);
+    await releaseReplacement.promise;
+    return { stdout: prompt };
+  };
+
+  await worker.register();
+  const { job } = await jsonRequest(app, "POST", "/v1/jobs", {
+    id: "expired", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: "retry" }
+  });
+  worker.enqueueWork("job", job);
+  const original = await originalStarted.promise;
+  const statusRead = worker.reconcileActiveJobs();
+  statusRead.catch(() => {});
+  assert.equal(requests.filter(({ path }) => path === route).length, 1);
+  app.store.db.prepare("UPDATE agents SET last_seen = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", "worker");
+  assert.deepEqual(app.store.refreshStaleJobs().map(({ status }) => status), ["queued"]);
+  await worker.sendHeartbeat();
+  const snapshot = await jsonRequest(app, "GET", "/v1/pending?agent_id=worker&ids_only=1&include_job_state=1", undefined,
+    { "x-agent-id": "worker" });
+  assert.deepEqual(snapshot.jobs, [{ id: job.id, status: "queued", attempts: 1 }]);
+
+  await worker.replayPending();
+  assert.equal(original.aborted, true);
+  await replacementClaimed.promise;
+  oldPending = snapshot;
+  await worker.replayPending();
+  releaseClaim.resolve();
+  const replacement = await replacementStarted.promise;
+  await worker.replayPending();
+  assert.equal(replacement.aborted, false);
+  releaseReplacement.resolve();
+  await worker.drainPromise;
+
+  assert.equal(requests.filter(({ path }) => path === claimRoute).length, 2);
+  const completed = app.store.getJob(job.id);
+  assert.equal(completed.attempts, 2);
+  assert.equal(completed.status, "completed");
+  assert.deepEqual(completed.result, { stdout: "retry" });
+});
+
 test("pending work replays a requeued job while its old result is being retried", async (t) => {
-  for (const scenario of ["reconciliation sees the requeue", "the relay rejects the in-flight resend", "a requeue event aborts the resend"]) {
+  for (const scenario of [
+    "reconciliation sees the requeue",
+    "the relay rejects the resend after an ID-only replay",
+    "pending replay aborts the resend",
+    "a requeue event aborts the resend"
+  ]) {
     await t.test(scenario, async (t) => {
       const requeueBeforeRetry = scenario === "reconciliation sees the requeue";
+      const legacyPending = scenario === "the relay rejects the resend after an ID-only replay";
       const liveRequeue = scenario === "a requeue event aborts the resend";
       t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 9, 23) });
       const app = createServer({ dbPath: ":memory:", token: "" });
@@ -1558,7 +1643,11 @@ test("pending work replays a requeued job while its old result is being retried"
           resendStarted.resolve();
           await releaseResend.promise;
         }
-        return request(path, options);
+        const value = await request(path, options);
+        if (legacyPending && path.startsWith("/v1/pending?")) {
+          return { ...value, jobs: value.jobs.map(({ id }) => ({ id })) };
+        }
+        return value;
       };
       const messageStarted = Promise.withResolvers();
       let executions = 0;
@@ -1616,7 +1705,7 @@ test("pending work replays a requeued job while its old result is being retried"
       assert.equal(completed.attempts, 2);
       assert.deepEqual(completed.result, { stdout: "attempt 2" });
       assert.equal(executions, 2);
-      assert.equal(deliveries, requeueBeforeRetry || liveRequeue ? 2 : 3);
+      assert.equal(deliveries, legacyPending ? 3 : 2);
       assert.equal(requests.filter(({ path }) => path === "/v1/pending").length, liveRequeue ? 0 : 1);
     });
   }

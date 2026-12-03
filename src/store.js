@@ -368,14 +368,18 @@ export class Store {
     const boundedLimit = normalizeLimit(limit);
     const columns = idsOnly ? "id" : "*";
     const replyableFilter = replyableOnly ? `AND ${MESSAGE_REPLY_ROUTE_IS_VALID}` : "";
-    const messages = this.db.prepare(`
-      SELECT ${columns} FROM messages
-      WHERE recipient = ? AND status IN ('queued', 'delivered') AND ${ADDRESSABLE_MESSAGE_ID}
+    const messageColumns = idsOnly ? "id, created_at" : "*";
+    const messageQueries = ["queued", "delivered"].map((status) => `
+      SELECT ${messageColumns} FROM messages
+      WHERE recipient = :agentId AND status = '${status}' AND ${ADDRESSABLE_MESSAGE_ID}
         AND ${readableJsonSql("payload")}
       ${replyableFilter}
+    `);
+    const messages = this.db.prepare(`
+      ${messageQueries.join("UNION ALL")}
       ORDER BY created_at ASC
-      LIMIT ?
-    `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#message(row));
+      LIMIT :limit
+    `).all({ agentId, limit: boundedLimit }).map((row) => idsOnly ? { id: row.id } : this.#message(row));
     const agent = supportedJobsOnly
       ? this.db.prepare(`SELECT ${AGENT_CAPABILITIES}, kind FROM agents WHERE id = ?`).get(agentId)
       : null;

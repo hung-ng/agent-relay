@@ -630,6 +630,53 @@ test("pending work can exclude jobs outside the registered capabilities", (t) =>
   ]);
 });
 
+test("pending message pages use the status index to skip acknowledged history", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const update = store.db.prepare("UPDATE messages SET created_at = ?, sender = ?, payload = ? WHERE id = ?");
+  const create = (id, offset, { delivered = false, sender = "operator", payload = '{"body":"inspect"}' } = {}) => {
+    store.createMessage({ id, sender: "operator", recipient: "worker", type: "request" });
+    if (delivered) store.markMessageDelivered(id);
+    update.run(new Date(Date.UTC(2000, 0, 1, 0, 0, 0, offset)).toISOString(), sender, payload, id);
+  };
+  for (let index = 0; index < 50; index++) {
+    const id = `acknowledged-${index}`;
+    create(id, -100 + index);
+    store.acknowledgeMessage(id);
+  }
+  create("unreadable", 0, { delivered: true, payload: "{" });
+  create("unreplyable", 1, { sender: "operator-😀" });
+  const nested = `${"[".repeat(1100)}0${"]".repeat(1100)}`;
+  create("legacy", 2, { delivered: true, payload: `{"body":"legacy","context":${nested}}` });
+  create("queued", 3);
+  create("delivered", 4, { delivered: true });
+  create("tied-queued", 5);
+  create("tied-delivered", 5, { delivered: true });
+  for (let index = 0; index < 30; index++) {
+    create(`later-queued-${index}`, 6 + index);
+    create(`later-delivered-${index}`, 6 + index, { delivered: true });
+  }
+
+  let plan;
+  const prepare = store.db.prepare.bind(store.db);
+  t.mock.method(store.db, "prepare", (sql) => {
+    const statement = prepare(sql);
+    if (!sql.includes("FROM messages")) return statement;
+    return { all(...args) {
+      plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(({ detail }) => detail);
+      return statement.all(...args);
+    } };
+  });
+  for (const idsOnly of [true, false]) {
+    const { messages } = store.getPendingWork("worker", 5, { idsOnly, replyableOnly: true });
+    assert.deepEqual(messages.slice(0, 3).map(({ id }) => id), ["legacy", "queued", "delivered"]);
+    assert.deepEqual(messages.slice(3).map(({ id }) => id).sort(), ["tied-delivered", "tied-queued"]);
+    if (idsOnly) assert.deepEqual(messages[0], { id: "legacy" });
+    else assert.equal(messages[0].payload.body, "legacy");
+    assert.equal(plan.filter((step) => step.includes("messages_recipient_status")).length, 2, plan.join("\n"));
+  }
+});
+
 test("pending job pages stop scanning once the oldest supported work is found", (t) => {
   const store = new Store(":memory:");
   t.after(() => store.close());
