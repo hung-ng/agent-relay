@@ -1,6 +1,22 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { chmodSync, closeSync, fchmodSync, lstatSync, openSync } from "node:fs";
 import { mkdir, open, rename, unlink } from "node:fs/promises";
+
+export function preparePrivateLockFile(filename, description) {
+  let descriptor;
+  try {
+    descriptor = openSync(filename, "wx", 0o600);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    const entry = lstatSync(filename);
+    if (!entry.isFile() || entry.nlink !== 1) throw new Error(`${description} must be a regular file without aliases`);
+    if ((entry.mode & 0o777) !== 0o600) chmodSync(filename, 0o600);
+    return;
+  }
+  try { fchmodSync(descriptor, 0o600); }
+  finally { closeSync(descriptor); }
+}
 
 export async function writePrivateFile(filename, content, { install = rename } = {}) {
   const directory = path.dirname(filename);

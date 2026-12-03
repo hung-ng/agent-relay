@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { setImmediate as flushTimers } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { main, parseArgs, parseWaitMs } from "../src/cli.js";
+import { createServer } from "../src/server.js";
 
 test("the CLI runs through an npm bin symlink", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-relay-bin-"));
@@ -62,7 +64,7 @@ test("task creation and polling preserve a reverse-proxy path prefix", async (t)
     Response.json({ job: { id: "job", status: method === "POST" ? "queued" : "completed" } })
   );
 
-  await main(["task", "--server", "https://relay.example.invalid/team/edge%23relay///", "--target-agent", "worker", "--prompt", "inspect"]);
+  await main(["task", "--server", "https://relay.example.invalid/team/edge%23relay///", "--target-agent", "worker", "--prompt", "inspect", "--id", "job"]);
 
   assert.deepEqual(fetch.mock.calls.map(({ arguments: [url, { method }] }) => [method, url]), [
     ["POST", "https://relay.example.invalid/team/edge%23relay/v1/jobs"],
@@ -111,7 +113,7 @@ test("the task wait deadline also stops an in-progress status request", async (t
         });
       });
 
-      const args = action === "wait" ? ["wait", "--job-id", "job"] : ["--target-agent", "worker", "--prompt", "inspect"];
+      const args = action === "wait" ? ["wait", "--job-id", "job"] : ["--target-agent", "worker", "--prompt", "inspect", "--id", "job"];
       await main(["task", ...args, "--server", "http://relay", "--wait-ms", "100"]);
 
       assert.equal(statusAborted, true);
@@ -415,19 +417,162 @@ test("task submission prints the durable job receipt when polling fails", async 
   t.after(() => { process.exitCode = previousExitCode; });
   const output = t.mock.method(console, "log", () => {});
   const diagnostics = t.mock.method(console, "error", () => {});
-  const submitted = { id: "created-by-relay", status: "queued" };
-  const fetch = t.mock.method(globalThis, "fetch", async (_url, { method }) => {
-    return method === "POST" ? Response.json({ job: submitted }, { status: 201 })
-      : Response.json({ error: "status route unavailable" }, { status: 404 });
+  let submitted;
+  const fetch = t.mock.method(globalThis, "fetch", async (_url, { method, body }) => {
+    if (method === "POST") {
+      submitted = { id: JSON.parse(body).id, status: "queued" };
+      return Response.json({ job: submitted }, { status: 201 });
+    }
+    return Response.json({ error: "status route unavailable" }, { status: 404 });
   });
 
   await main(["task", "--server", "http://relay", "--target-agent", "worker", "--prompt", "inspect"]);
 
   assert.deepEqual(fetch.mock.calls.map(({ arguments: [url, { method }] }) => [method, url]), [
-    ["POST", "http://relay/v1/jobs"], ["GET", "http://relay/v1/jobs/created-by-relay"]
+    ["POST", "http://relay/v1/jobs"], ["GET", `http://relay/v1/jobs/${submitted.id}`]
   ]);
   assert.equal(process.exitCode, 1);
   assert.equal(output.mock.callCount(), 1);
   assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), submitted);
-  assert.match(diagnostics.mock.calls[0].arguments[0], /created-by-relay.*status route unavailable/);
+  assert.match(diagnostics.mock.calls[0].arguments[0], /was submitted but waiting failed: status route unavailable/);
+  assert.ok(diagnostics.mock.calls[0].arguments[0].includes(submitted.id));
+});
+
+test("task submission retries an ambiguous POST with the same durable ID", async (t) => {
+  const cases = [
+    ["closed socket", 500],
+    ["bad gateway with a retry delay", 2_000],
+    ["stalled receipt body", 30_500],
+    ["malformed receipt body", 500],
+    ["missing receipt fields", 500]
+  ];
+  for (const [problem, retryAt] of cases) await t.test(problem, async (t) => {
+    const previousExitCode = process.exitCode;
+    t.after(() => { process.exitCode = previousExitCode; });
+    const now = Date.UTC(2026, 0, 1);
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+    await flushTimers();
+    const output = t.mock.method(console, "log", () => {});
+    const diagnostics = t.mock.method(console, "error", () => {});
+    const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+    t.after(() => app.close());
+    app.store.registerAgent({ id: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"] });
+    const attempts = [];
+    const submit = t.mock.method(globalThis, "fetch", async (url, { method, headers, body, signal }) => {
+      attempts.push({ time: Date.now() - now, body });
+      const response = await new Promise((resolve) => {
+        const request = {
+          method, url: new URL(url).pathname, headers,
+          async *[Symbol.asyncIterator]() { if (body !== undefined) yield Buffer.from(body); }
+        };
+        const reply = Object.assign(new EventEmitter(), {
+          writeHead(status, headers) { this.status = status; this.headers = headers; },
+          end(text) { resolve(new Response(text, { status: this.status, headers: this.headers })); }
+        });
+        app.server.emit("request", request, reply);
+      });
+      if (attempts.length !== 1) return response;
+      assert.equal(response.status, 201);
+      app.store.db.prepare("UPDATE agents SET last_seen = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", "worker");
+      switch (problem) {
+        case "closed socket":
+          throw new TypeError("fetch failed", { cause: Object.assign(new Error("socket closed"), { code: "UND_ERR_SOCKET" }) });
+        case "bad gateway with a retry delay":
+          return Response.json({ error: "bad gateway" }, { status: 502, headers: { "Retry-After": "2" } });
+        case "stalled receipt body":
+          return { ok: true, status: 201, json: () => new Promise((_, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          }) };
+        case "malformed receipt body":
+          return new Response("bad receipt", { status: 201 });
+        case "missing receipt fields":
+          return Response.json({}, { status: 201 });
+      }
+    });
+
+    const running = main(["task", "--server", "http://relay", "--target-agent", "worker", "--prompt", "inspect", "--wait-ms", "0"]);
+    await flushTimers();
+    if (problem === "stalled receipt body") {
+      t.mock.timers.tick(30_000);
+      await flushTimers();
+      t.mock.timers.tick(retryAt - 30_000 - 1);
+    } else {
+      t.mock.timers.tick(retryAt - 1);
+    }
+    await flushTimers();
+    assert.equal(submit.mock.callCount(), 1);
+    t.mock.timers.tick(1);
+    await running;
+
+    assert.deepEqual(attempts.map(({ time }) => time), [0, retryAt]);
+    assert.equal(attempts[0].body, attempts[1].body);
+    const id = JSON.parse(attempts[0].body).id;
+    assert.match(id, /^[\da-f-]{36}$/);
+    assert.equal(app.store.db.prepare("SELECT COUNT(*) AS count FROM jobs").get().count, 1);
+    assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), app.store.getJob(id));
+    assert.equal(diagnostics.mock.callCount(), 0);
+    assert.equal(process.exitCode, previousExitCode);
+  });
+});
+
+test("task submission bounds unconfirmed retries and reports the caller's ID", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const output = t.mock.method(console, "log", () => {});
+  const diagnostics = t.mock.method(console, "error", () => {});
+  const attempts = [];
+  t.mock.method(globalThis, "fetch", async (_url, { body, signal }) => {
+    attempts.push([Date.now() - now, JSON.parse(body).id]);
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  });
+
+  const running = main(["task", "--server", "http://relay", "--target-agent", "worker", "--prompt", "inspect", "--id", " kept-id ", "--wait-ms", "0"]);
+  await flushTimers();
+  t.mock.timers.tick(30_000);
+  await flushTimers();
+  t.mock.timers.tick(500);
+  await flushTimers();
+  t.mock.timers.tick(29_500);
+  await running;
+
+  assert.deepEqual(attempts, [[0, "kept-id"], [30_500, "kept-id"]]);
+  assert.equal(output.mock.callCount(), 0);
+  assert.equal(process.exitCode, 1);
+  assert.match(diagnostics.mock.calls[0].arguments[0], /could not confirm submission for job kept-id: submission timed out/);
+});
+
+test("task submission does not retry a definite HTTP rejection", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const output = t.mock.method(console, "log", () => {});
+  const diagnostics = t.mock.method(console, "error", () => {});
+  const submit = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "unauthorized" }, { status: 401 }));
+
+  await main(["task", "--server", "http://relay", "--target-agent", "worker", "--prompt", "inspect", "--wait-ms", "0"]);
+
+  assert.equal(submit.mock.callCount(), 1);
+  assert.equal(output.mock.callCount(), 0);
+  assert.equal(process.exitCode, 1);
+  assert.equal(diagnostics.mock.calls[0].arguments[0], "agent-relay task failed: unauthorized");
+});
+
+test("task submission does not replay a receipt that names a different job", async (t) => {
+  for (const status of ["queued", undefined]) await t.test(status ?? "missing status", async (t) => {
+    const previousExitCode = process.exitCode;
+    t.after(() => { process.exitCode = previousExitCode; });
+    const output = t.mock.method(console, "log", () => {});
+    const diagnostics = t.mock.method(console, "error", () => {});
+    const submit = t.mock.method(globalThis, "fetch", async () => Response.json({
+      job: { id: "unexpected-id", status }
+    }, { status: 201 }));
+
+    await main(["task", "--server", "http://relay", "--target-agent", "worker", "--prompt", "inspect", "--id", "expected-id", "--wait-ms", "0"]);
+
+    assert.equal(submit.mock.callCount(), 1);
+    assert.equal(output.mock.callCount(), 0);
+    assert.equal(process.exitCode, 1);
+    assert.match(diagnostics.mock.calls[0].arguments[0], /expected-id.*relay returned a receipt for job unexpected-id/);
+  });
 });

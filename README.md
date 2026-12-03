@@ -26,6 +26,8 @@ For a coordinated credential change, the coordinator can temporarily accept the 
 
 Workers register an agent, keep a heartbeat, listen for jobs, and execute supported work locally.
 
+A worker retries temporary registration failures at startup with increasing delays. A server can extend the delay up to five minutes with `Retry-After`. Permanent registration errors stop startup and report the error.
+
 ```bash
 # Probe worker on the MacBook
 node src/cli.js worker \
@@ -150,7 +152,7 @@ Use `--source-host` instead of `--target-agent` when the relay should select an 
 
 Host-based workflow requests select an online Codex worker with the required capability.
 
-Pass `--id YOUR_STABLE_ID` when submitting a task that you may need to retry after a timeout. The same ID returns the original job, including when its worker has since gone offline. Workflow execution modes must match their workflow, and implementation work always requires `agent.task.write`.
+The CLI assigns a job ID before submitting a task. If it cannot confirm the response, it can retry once with the same ID within a 60-second submission window. If confirmation still fails, the CLI reports that ID. Pass `--id YOUR_STABLE_ID` to carry the ID across CLI invocations. The same ID returns the original job, including when its worker has since gone offline. Workflow execution modes must match their workflow, and implementation work always requires `agent.task.write`.
 
 The CLI also supports durable follow-up actions:
 

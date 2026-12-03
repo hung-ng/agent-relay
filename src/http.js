@@ -87,6 +87,18 @@ export function normalizeRelayBaseUrl(value, field = "relay base URL") {
   return url.href.replace(/\/+$/, "");
 }
 
+const RETRYABLE_RELAY_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const RETRYABLE_RELAY_TRANSPORT_ERRORS = new Set([
+  "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT",
+  "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET"
+]);
+
+export function isRetryableRelayError(error) {
+  if (typeof error?.status === "number") return RETRYABLE_RELAY_STATUSES.has(error.status);
+  // Fetch and the JSON reader can each wrap an underlying connection error.
+  return [error?.code, error?.cause?.code, error?.cause?.cause?.code].some((code) => RETRYABLE_RELAY_TRANSPORT_ERRORS.has(code));
+}
+
 export async function requestJson(
   url,
   { method = "GET", headers = {}, body, fetchImpl = fetch, timeoutMs = 30_000, signal } = {}

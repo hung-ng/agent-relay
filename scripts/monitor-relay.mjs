@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { chmodSync, closeSync, lstatSync, openSync } from "node:fs";
 import { lstat, mkdir, open, readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { jsonExceedsDepth } from "../src/body.js";
 import { assertRelayCheck, normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "../src/http.js";
-import { writePrivateFile } from "../src/files.js";
+import { preparePrivateLockFile, writePrivateFile } from "../src/files.js";
 
 const STATE_LOCK_TIMEOUT_MS = 5_000;
 const STATE_LOCK_RETRY_MS = 20;
@@ -124,14 +123,7 @@ async function withStateTransaction(stateFile, operation) {
   const directory = path.dirname(stateFile);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const filename = path.join(directory, `.${path.basename(stateFile)}.lock.sqlite`);
-  try {
-    closeSync(openSync(filename, "wx", 0o600));
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-    const entry = lstatSync(filename);
-    if (!entry.isFile() || entry.nlink !== 1) throw new Error("monitor state lock must be a regular file without aliases");
-    if ((entry.mode & 0o777) !== 0o600) chmodSync(filename, 0o600);
-  }
+  preparePrivateLockFile(filename, "monitor state lock");
   const database = new DatabaseSync(filename);
   try {
     database.exec("PRAGMA busy_timeout = 0");

@@ -103,6 +103,72 @@ async function advanceTime(t, milliseconds) {
   }
 }
 
+test("worker startup retries registration and replays work when the relay recovers", async (t) => {
+  const start = Date.UTC(2026, 9, 23);
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { log() {}, error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  const requests = mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  const registrations = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (new URL(url).pathname === "/v1/agents/register") {
+      registrations.push(Date.now() - start);
+      if (registrations.length === 1) return Response.json({ error: "relay starting" }, { status: 503 });
+      if (registrations.length === 2) return Response.json({}, { status: 429, headers: { "Retry-After": "3" } });
+    }
+    return relayFetch(url, options);
+  });
+  worker.runAgentTask = async ({ prompt }) => ({ stdout: prompt });
+  const job = app.store.createJob({ kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "resume" } });
+
+  const starting = worker.start().then(() => "started", (error) => error);
+  await nextTurn();
+  await advanceTime(t, 999);
+  assert.deepEqual(registrations, [0]);
+  await advanceTime(t, 1);
+  assert.deepEqual(registrations, [0, 1000]);
+  await advanceTime(t, 2999);
+  assert.deepEqual(registrations, [0, 1000]);
+  await advanceTime(t, 1);
+  assert.equal(await starting, "started");
+  await worker.drainPromise;
+
+  assert.equal(registrations[2], 4000);
+  assert.equal(app.store.getJob(job.id).status, "completed");
+  assert.equal(requests.filter(({ path }) => path === "/v1/events").length, 1);
+  await advanceTime(t, 15_000);
+  assert.equal(requests.filter(({ path }) => path.endsWith("/heartbeat")).length, 1);
+});
+
+test("stop interrupts startup registration backoff", { timeout: 2000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", logger: { error() {} } });
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({}, { status: 503 }));
+  const starting = worker.start().then(() => "stopped", (error) => error);
+  await nextTurn();
+
+  await worker.stop();
+  assert.equal(await starting, "stopped");
+  await advanceTime(t, 30_000);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("worker startup reports rejected credentials without retrying", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+  t.after(() => worker.stop());
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ error: "unauthorized" }, { status: 401 }));
+
+  await assert.rejects(worker.start(), { status: 401, message: "unauthorized" });
+  await advanceTime(t, 30_000);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
 test("scheduled heartbeats keep a running claim alive during slow reconciliation", async (t) => {
   const start = Date.UTC(2026, 9, 23);
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });

@@ -500,6 +500,32 @@ test("a backup cannot use the source database as its rollback journal", async (t
   finally { snapshot.close(); }
 });
 
+test("backup rejects files aliased into its lock path", async (t) => {
+  for (const kind of ["symlink", "hard link"]) await t.test(kind, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-lock-alias-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const dbPath = path.join(root, "relay.db");
+    new Store(dbPath).close();
+    const outside = path.join(root, "outside.sqlite");
+    const database = new DatabaseSync(outside);
+    try { database.exec("CREATE TABLE sample(value); INSERT INTO sample VALUES (42)"); }
+    finally { database.close(); }
+    await chmod(outside, 0o644);
+    const before = await readFile(outside);
+    const backupDir = path.join(root, "backups");
+    await mkdir(backupDir);
+    const lockPath = path.join(backupDir, ".backup-lock.sqlite");
+    if (kind === "symlink") await symlink(outside, lockPath);
+    else await link(outside, lockPath);
+
+    await assert.rejects(backupDatabase({ dbPath, backupDir }), /backup lock must be a regular file without aliases/);
+
+    assert.deepEqual(await readFile(outside), before);
+    assert.equal((await stat(outside)).mode & 0o777, 0o644);
+    assert.deepEqual(await readdir(backupDir), [".backup-lock.sqlite"]);
+  });
+});
+
 test("monitor checks relay health and the expected online capability", async () => {
   const responses = {
     "/healthz": { ok: true, service: "agent-relay" },

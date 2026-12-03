@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { setTimeout as delay } from "node:timers/promises";
+import timers from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { isDeepStrictEqual } from "node:util";
 import { runProbe } from "./probes.js";
-import { normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "./http.js";
+import { isRetryableRelayError, normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "./http.js";
 import { messageTypeExpectsReply, normalizeCapabilities } from "./routing.js";
 import { replyIdForMessage, validateAgentId } from "./identifiers.js";
 
@@ -14,6 +14,9 @@ const EVENT_IDLE_TIMEOUT_MS = 45_000;
 const MAX_EVENT_BUFFER = 2_097_152;
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 const PROCESS_DRAIN_TIMEOUT_MS = 1_000;
+const FIRST_RECONNECT_DELAY_MS = 1_000;
+const MAX_RECONNECT_DELAY_MS = 30_000;
+const MAX_REGISTRATION_RETRY_AFTER_MS = 300_000;
 
 export class Worker {
   constructor({ serverUrl, agentId, hostId, kind = "probe", capabilities = ["network.probe"], token = "", command = null, cwd = process.cwd(), allowWrite = false, taskTimeoutMs = 600_000, logger = console }) {
@@ -37,14 +40,14 @@ export class Worker {
     this.messageReplies = new Map();
     this.pendingWork = new Map();
     this.drainPromise = null;
-    this.reconnectDelayMs = 1000;
+    this.reconnectDelayMs = FIRST_RECONNECT_DELAY_MS;
   }
 
   start() {
     if (this.stopped || this.heartbeatTimer) return Promise.resolve();
     if (!this.startupPromise) {
       this.startupPromise = (async () => {
-        await this.register();
+        await this.registerOnStartup();
         if (this.stopped) return;
         this.heartbeatTimer = setInterval(() => {
           this.sendHeartbeat().catch((error) => { if (!this.stopped) this.logger.error(error); });
@@ -57,6 +60,26 @@ export class Worker {
       })().finally(() => { this.startupPromise = null; });
     }
     return this.startupPromise;
+  }
+
+  async registerOnStartup() {
+    let backoffMs = FIRST_RECONNECT_DELAY_MS;
+    while (!this.stopped) {
+      try {
+        await this.register();
+        return;
+      } catch (error) {
+        if (this.stopped) return;
+        if (!isRetryableRelayError(error)) throw error;
+        const retryAfterMs = Math.min(error.retryAfterMs ?? 0, MAX_REGISTRATION_RETRY_AFTER_MS);
+        const waitMs = Math.max(backoffMs, retryAfterMs);
+        this.logger.error(`agent-relay retrying registration in ${waitMs} ms after ${error.message}`);
+        await timers.setTimeout(waitMs, null, { signal: this.abortController.signal }).catch((error) => {
+          if (!this.stopped) throw error;
+        });
+        backoffMs = Math.min(backoffMs * 2, MAX_RECONNECT_DELAY_MS);
+      }
+    }
   }
 
   async stop() {
@@ -180,7 +203,7 @@ export class Worker {
         clearTimeout(connectTimer);
         connectTimer = null;
         if (!response.ok || !response.body) throw new Error(`event stream failed: ${response.status}`);
-        this.reconnectDelayMs = 1000;
+        this.reconnectDelayMs = FIRST_RECONNECT_DELAY_MS;
         this.replayPending().catch((error) => {
           if (!this.stopped) this.logger.error(`agent-relay pending replay failed: ${error.message}`);
         });
@@ -189,8 +212,8 @@ export class Worker {
       } catch (error) {
         if (!this.stopped) {
           this.logger.error(`agent-relay connection lost: ${error.message}`);
-          await delay(this.reconnectDelayMs, null, { signal: this.abortController.signal }).catch(() => {});
-          this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 30_000);
+          await timers.setTimeout(this.reconnectDelayMs, null, { signal: this.abortController.signal }).catch(() => {});
+          this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
         }
       } finally {
         if (connectTimer) clearTimeout(connectTimer);

@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { chmod, lstat, mkdir, open, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { preparePrivateLockFile } from "../src/files.js";
 
 const BACKUP_FILENAME = /^agent-relay-\d{8}T\d{9}Z\.db$/;
 const PARTIAL_SUFFIX = ".partial";
@@ -23,7 +24,7 @@ export async function backupDatabase({
   let release;
   let ownedPartialPath;
   try {
-    release = await acquireMutex(path.join(backupDir, ".backup-lock.sqlite"));
+    release = acquireMutex(path.join(backupDir, ".backup-lock.sqlite"));
     await readSourceIdentity(dbPath, sourceIdentity);
     source = new DatabaseSync(dbPath, { readOnly: true });
     source.exec("PRAGMA busy_timeout = 5000;");
@@ -103,10 +104,10 @@ async function readSourceIdentity(filename, expected) {
   return identity;
 }
 
-async function acquireMutex(filename) {
+function acquireMutex(filename) {
+  preparePrivateLockFile(filename, "backup lock");
   const database = new DatabaseSync(filename);
   try {
-    await chmod(filename, 0o600);
     database.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
   } catch (error) {
     database.close();

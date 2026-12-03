@@ -5,18 +5,16 @@ import path from "node:path";
 import timers from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { jsonExceedsDepth } from "./body.js";
+import { normalizeRecordId } from "./identifiers.js";
 import { defaultWorkerCapabilities } from "./routing.js";
 import { createServer } from "./server.js";
 import { Worker } from "./worker.js";
 import { buildTaskPayload, listWorkflows } from "./workflows.js";
-import { normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "./http.js";
+import { isRetryableRelayError, normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "./http.js";
 
-const RETRYABLE_POLL_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
-const RETRYABLE_POLL_TRANSPORT_ERRORS = new Set([
-  "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT",
-  "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET"
-]);
 const TASK_POLL_INTERVAL_MS = 500;
+const TASK_SUBMISSION_TIMEOUT_MS = 60_000;
+const TASK_SUBMISSION_MAX_ATTEMPTS = 2;
 const TASK_ACTION_VALUE_FLAGS = {
   run: ["requested-by", "target-agent", "source-host", "target-host", "workflow", "prompt", "cwd", "max-attempts", "wait-ms"],
   status: ["job-id"],
@@ -179,7 +177,7 @@ async function runTask(action, options) {
   }
 
   const body = {
-    ...(options.id === undefined ? {} : { id: options.id }),
+    id: normalizeRecordId(options.id, "job id"),
     kind: "agent.task",
     capability: payload.execution_mode === "write" ? "agent.task.write" : "agent.task",
     requested_by: requestedBy,
@@ -189,7 +187,7 @@ async function runTask(action, options) {
     max_attempts: options.max_attempts === undefined ? undefined : Number(options.max_attempts),
     payload
   };
-  const { job: submitted } = await requestJson(`${server}/v1/jobs`, { method: "POST", headers, body });
+  const submitted = await submitTask(server, body, headers);
   const waitMs = parseWaitMs(options.wait_ms);
   let waited;
   try {
@@ -202,6 +200,41 @@ async function runTask(action, options) {
     throw new Error(`job ${submitted.id} was submitted but waiting failed: ${error.message}`, { cause: error });
   }
   printTaskResult(waited, submitted.id);
+}
+
+async function submitTask(server, body, headers) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(), TASK_SUBMISSION_TIMEOUT_MS);
+  let unconfirmed = false;
+  try {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const result = await requestJson(`${server}/v1/jobs`, { method: "POST", body, headers, signal });
+        const job = result?.job;
+        if (typeof job?.id === "string" && job.id && job.id !== body.id) {
+          unconfirmed = true;
+          throw new Error(`relay returned a receipt for job ${job.id}`);
+        }
+        if (job?.id !== body.id || !isJobStatus(job.status)) {
+          throw Object.assign(new Error("relay returned an invalid job submission receipt"), { code: "EINVALIDJSON" });
+        }
+        return job;
+      } catch (error) {
+        const retryable = isRetryableRelayError(error) || error?.code === "EINVALIDJSON";
+        unconfirmed ||= retryable || signal.aborted;
+        if (!retryable || signal.aborted || attempt === TASK_SUBMISSION_MAX_ATTEMPTS) throw error;
+        const delayMs = Math.max(TASK_POLL_INTERVAL_MS, error.retryAfterMs ?? 0);
+        await timers.setTimeout(Math.min(delayMs, TASK_SUBMISSION_TIMEOUT_MS), undefined, { signal });
+      }
+    }
+  } catch (error) {
+    if (!unconfirmed) throw error;
+    const message = signal.aborted ? "submission timed out" : error.message;
+    throw new Error(`could not confirm submission for job ${body.id}: ${message}`, { cause: error });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function printTaskResult({ job, timedOut }, jobId) {
@@ -222,8 +255,7 @@ function printJob(job) {
 
 async function getJob(server, id, headers, signal) {
   const result = await requestJson(`${server}/v1/jobs/${encodeURIComponent(id)}`, { headers, signal });
-  const status = result?.job?.status;
-  if (status !== "queued" && status !== "running" && !isTerminal(status)) {
+  if (!isJobStatus(result?.job?.status)) {
     throw new Error("relay returned an invalid job status");
   }
   return result.job;
@@ -246,7 +278,7 @@ async function waitForJob(server, id, { headers, timeoutMs, initialJob = null })
         job = await getJob(server, id, headers, controller.signal);
         if (isTerminal(job.status)) return { job, timedOut: false };
       } catch (error) {
-        if (!isRetryablePollError(error)) throw error;
+        if (!isRetryableRelayError(error)) throw error;
         pollDelayMs = Math.max(pollDelayMs, error.retryAfterMs ?? 0);
       }
       await timers.setTimeout(Math.min(pollDelayMs, timeoutMs), undefined, { signal: controller.signal });
@@ -259,12 +291,6 @@ async function waitForJob(server, id, { headers, timeoutMs, initialJob = null })
   }
 }
 
-function isRetryablePollError(error) {
-  if (typeof error?.status === "number") return RETRYABLE_POLL_STATUSES.has(error.status);
-  // Fetch and the JSON reader can each wrap an underlying connection error.
-  return [error?.code, error?.cause?.code, error?.cause?.cause?.code].some((code) => RETRYABLE_POLL_TRANSPORT_ERRORS.has(code));
-}
-
 export function parseWaitMs(value) {
   if (value === undefined) return 30000;
   const parsed = Number(value);
@@ -273,6 +299,10 @@ export function parseWaitMs(value) {
 
 function isTerminal(status) {
   return ["completed", "failed", "cancelled"].includes(status);
+}
+
+function isJobStatus(status) {
+  return status === "queued" || status === "running" || isTerminal(status);
 }
 
 export function parseArgs(args) {
