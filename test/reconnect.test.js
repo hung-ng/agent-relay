@@ -752,6 +752,7 @@ test("an invalid job status response does not interrupt the running attempt", { 
   mockTransport(t, app);
   const relayFetch = globalThis.fetch;
   const invalid = [
+    null,
     { id: "other", status: "cancelled" },
     { status: "unknown" },
     { attempts: 0 },
@@ -759,7 +760,8 @@ test("an invalid job status response does not interrupt the running attempt", { 
   ];
   t.mock.method(globalThis, "fetch", (url, options) => {
     if (new URL(url).pathname === "/v1/jobs/review" && invalid.length > 0) {
-      return Response.json({ job: { ...app.store.getJob("review"), ...invalid.shift() } });
+      const receipt = invalid.shift();
+      return Response.json(receipt === null ? null : { job: { ...app.store.getJob("review"), ...receipt } });
     }
     return relayFetch(url, options);
   });
@@ -1555,6 +1557,103 @@ test("a missing result route does not discard an outcome for an active claim", a
   assert.equal(retryError?.status, 404);
   assert.equal(app.store.getJob(job.id).status, "completed");
   assert.equal(deliveries, 3);
+});
+
+test("unconfirmed job routes preserve the result for the same claim", async (t) => {
+  const cases = [
+    ["status route missing", "", 404, () => new Response("<h1>Not found</h1>", { status: 404 })],
+    ["malformed job-missing error", "", 404, () => Response.json({ error: ["job not found"] }, { status: 404 })],
+    ["claim route missing", "/claim", 404, () => Response.json({ error: "claim route not found" }, { status: 404 })],
+    ["ambiguous claim conflict", "/claim", 409, () => new Response("routing conflict", { status: 409 })],
+    ["malformed claim-conflict error", "/claim", 409, () => Response.json({ error: ["job is not available"] }, { status: 409 })]
+  ];
+  for (const [name, suffix, status, unavailable] of cases) await t.test(name, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    let completions = 0;
+    let interrupt = false;
+    t.mock.method(globalThis, "fetch", (url, options) => {
+      const { pathname } = new URL(url);
+      if (pathname === "/v1/jobs/review/complete" && ++completions === 1) {
+        return Response.json({ error: "relay temporarily unavailable" }, { status: 503 });
+      }
+      if (interrupt && pathname === `/v1/jobs/review${suffix}`) {
+        interrupt = false;
+        return unavailable();
+      }
+      return relayFetch(url, options);
+    });
+    let executions = 0;
+    worker.runAgentTask = async () => ({ stdout: `result ${++executions}` });
+    await worker.register();
+    const job = app.store.createJob({
+      id: "review", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "work" }
+    });
+
+    await assert.rejects(worker.handleJob(job), { status: 503 });
+    const { claim_token: token } = app.store.getJob(job.id);
+    interrupt = true;
+    const interrupted = suffix ? worker.handleJob(job) : worker.reconcileCachedJobOutcomes();
+    const error = await interrupted.catch((error) => error);
+    assert.equal(interrupt, false);
+    assert.equal(app.store.getJob(job.id).claim_token, token);
+
+    await worker.replayPending();
+    await worker.drainPromise;
+    const result = app.store.getJob(job.id);
+    assert.equal(executions, 1);
+    assert.equal(error?.status, status);
+    assert.equal(result.attempts, 1);
+    assert.equal(result.status, "completed");
+    assert.deepEqual(result.result, { stdout: "result 1" });
+  });
+});
+
+test("the worker stops an active job only after the relay reports it missing", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+  });
+  const running = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  t.after(async () => { finish.resolve(); await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  let missingRoute = true;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname === "/v1/jobs/review" && missingRoute) {
+      missingRoute = false;
+      return new Response("<h1>Not found</h1>", { status: 404 });
+    }
+    return relayFetch(url, options);
+  });
+  worker.runAgentTask = async (_payload, { signal }) => {
+    running.resolve(signal);
+    await finish.promise;
+    return { stdout: "result" };
+  };
+  await worker.register();
+  const job = app.store.createJob({
+    id: "review", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "work" }
+  });
+  worker.enqueueWork("job", job);
+  const signal = await running.promise;
+  const missingRouteError = await worker.reconcileActiveJobs().catch((error) => error);
+  assert.equal(signal.aborted, false);
+  assert.equal(missingRouteError?.status, 404);
+
+  app.store.db.prepare("DELETE FROM jobs WHERE id = ?").run(job.id);
+  worker.jobOutcomes.set("missing", { attempts: 1, claimToken: "lost-claim" });
+  await Promise.all([worker.reconcileActiveJobs(), worker.reconcileCachedJobOutcomes()]);
+  assert.equal(signal.aborted, true);
+  assert.equal(worker.jobOutcomes.has("missing"), false);
+  finish.resolve();
+  await worker.drainPromise;
 });
 
 test("normal replay keeps an outcome when an upgraded coordinator returns a null claim token", async (t) => {

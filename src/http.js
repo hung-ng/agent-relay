@@ -146,7 +146,8 @@ export async function requestJson(
       value = {};
     }
     if (failedResponse) {
-      const error = new Error(value?.error ?? `request failed: ${response.status}`);
+      const message = typeof value?.error === "string" ? value.error : `request failed: ${response.status}`;
+      const error = new Error(message);
       throw attachHttpFailure(error, failedResponse);
     }
     return value;

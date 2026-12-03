@@ -41,6 +41,27 @@ async function jsonRequest(app, method, url, body, headers) {
   return { response, value };
 }
 
+function beforeFirstWrite(t, database, statementText, action) {
+  let reached = false;
+  const beforeWrite = () => {
+    if (reached) return;
+    reached = true;
+    action();
+  };
+  const exec = database.exec.bind(database);
+  const prepare = database.prepare.bind(database);
+  t.mock.method(database, "exec", (sql) => {
+    if (sql === "BEGIN IMMEDIATE") beforeWrite();
+    return exec(sql);
+  });
+  t.mock.method(database, "prepare", (sql) => {
+    const statement = prepare(sql);
+    if (!sql.includes(statementText)) return statement;
+    return { run(...args) { beforeWrite(); return statement.run(...args); } };
+  });
+  return () => reached;
+}
+
 test("routing text validation covers direct Store writes", (t) => {
   const app = createServer({ dbPath: ":memory:", token: "" });
   t.after(() => app.close());
@@ -885,30 +906,15 @@ test("HTTP claims use the worker registration current at write time", async (t) 
     });
     if (retry) app.store.claimJob(job.id, "worker");
 
-    let reachedWrite = false;
-    const beforeWrite = () => {
-      if (reachedWrite) return;
-      reachedWrite = true;
+    const reachedWrite = beforeFirstWrite(t, app.store.db, "SET status = 'running'", () => {
       if (delay) t.mock.timers.tick(delay);
       if (update) other.registerAgent({ ...registration, ...update });
-    };
-    // Change the snapshot as the claim reaches SQLite's writer, with or without a transaction.
-    const exec = app.store.db.exec.bind(app.store.db);
-    const prepare = app.store.db.prepare.bind(app.store.db);
-    t.mock.method(app.store.db, "exec", (sql) => {
-      if (sql === "BEGIN IMMEDIATE") beforeWrite();
-      return exec(sql);
-    });
-    t.mock.method(app.store.db, "prepare", (sql) => {
-      const statement = prepare(sql);
-      if (!sql.includes("SET status = 'running'")) return statement;
-      return { run(...args) { beforeWrite(); return statement.run(...args); } };
     });
 
     const { response, value } = await jsonRequest(app, "POST", `/v1/jobs/${job.id}/claim`, {
       agent_id: "worker", claim_token_version: 1
     }, { "x-agent-id": "worker" });
-    assert.equal(reachedWrite, true);
+    assert.equal(reachedWrite(), true);
     if (error) {
       assert.equal(response.status, 403);
       assert.equal(value.error, error);
@@ -922,6 +928,94 @@ test("HTTP claims use the worker registration current at write time", async (t) 
       assert.ok(value.job.claim_token);
     }
   });
+});
+
+test("dispatch uses the target registration current at write time", async (t) => {
+  const cases = [
+    { name: "explicit target expires", delay: 45_001 },
+    { name: "explicit target loses its capability", update: { capabilities: [] } },
+    { name: "MCP host dispatch falls back after a kind change", update: { kind: "claude" }, mcp: true },
+    { name: "another writer creates the stable ID", replay: true }
+  ];
+  for (const { name, delay, update, mcp, replay } of cases) await t.test(name, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 23) });
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-dispatch-admission-"));
+    const dbPath = path.join(root, "relay.db");
+    const app = createServer({ dbPath, token: "", previousToken: "" });
+    const other = new Store(dbPath);
+    t.after(async () => { other.close(); app.close(); await rm(root, { recursive: true, force: true }); });
+    const registration = { hostId: "host", kind: "codex", capabilities: ["agent.task"] };
+    app.store.registerAgent({ id: "fallback", ...registration });
+    t.mock.timers.tick(1);
+    app.store.registerAgent({ id: "preferred", ...registration });
+    const delivered = [];
+    for (const id of ["preferred", "fallback"]) {
+      const stream = Object.assign(new EventEmitter(), requestFor("GET", `/v1/events?agent_id=${id}`, undefined, { "x-agent-id": id }));
+      const response = Object.assign(new EventEmitter(), {
+        writeHead(status) { assert.equal(status, 200); },
+        write(frame) {
+          if (frame.startsWith("event: job.created\n")) delivered.push([id, other.getJob("stable")?.target_agent]);
+          return true;
+        },
+        end() { this.emit("close"); }
+      });
+      app.server.emit("request", stream, response);
+    }
+    let original;
+    const reachedWrite = beforeFirstWrite(t, app.store.db, "INSERT INTO jobs", () => {
+      if (delay) t.mock.timers.tick(delay);
+      if (update) other.registerAgent({ id: "preferred", ...registration, ...update });
+      if (replay) original = other.createJob({ id: "stable", kind: "agent.task", requestedBy: "operator", targetAgent: "fallback" });
+    });
+    const input = {
+      id: "stable", kind: "agent.task", requested_by: "operator", payload: { prompt: "work", workflow: "review" },
+      ...(mcp ? { source_host: "host" } : { target_agent: "preferred" })
+    };
+    if (mcp) {
+      const { response, value } = await jsonRequest(app, "POST", "/mcp", {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "dispatch_job", arguments: input }
+      });
+      assert.equal(response.status, 200);
+      assert.equal(value.result.isError, undefined);
+      assert.equal(JSON.parse(value.result.content[0].text).target_agent, "fallback");
+      assert.deepEqual(delivered, [["fallback", "fallback"]]);
+    } else {
+      const { response, value } = await jsonRequest(app, "POST", "/v1/jobs", input);
+      if (replay) {
+        assert.equal(response.status, 201);
+        assert.deepEqual(value.job, original);
+      } else {
+        assert.equal(response.status, 409);
+        assert.equal(value.error, "target agent does not provide the required capability");
+        assert.equal(other.getJob("stable"), null);
+      }
+      assert.deepEqual(delivered, []);
+    }
+    assert.equal(reachedWrite(), true);
+  });
+});
+
+test("dispatch preserves the SQLite error when a full database rolls back automatically", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+  t.after(() => app.close());
+  app.store.registerAgent({ id: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"] });
+  const { page_count: pageCount } = app.store.db.prepare("PRAGMA page_count").get();
+  app.store.db.exec(`PRAGMA max_page_count = ${pageCount}`);
+  const input = {
+    id: "space-retry", kind: "agent.task", requested_by: "operator", target_agent: "worker",
+    payload: { prompt: "x".repeat(80_000) }
+  };
+  const { value } = await jsonRequest(app, "POST", "/mcp", {
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "dispatch_job", arguments: input }
+  });
+  assert.equal(value.result.isError, true);
+  assert.match(value.result.content[0].text, /database or disk is full/);
+  assert.equal(app.store.getJob(input.id), null);
+
+  app.store.db.exec(`PRAGMA max_page_count = ${pageCount + 64}`);
+  const retry = await jsonRequest(app, "POST", "/v1/jobs", input);
+  assert.equal(retry.response.status, 201);
+  assert.equal(retry.value.job.id, input.id);
 });
 
 test("job requests reject malformed options and workflow permission bypasses", async (t) => {

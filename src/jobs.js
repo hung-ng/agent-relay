@@ -18,6 +18,12 @@ export function dispatchJob({ store, publish }, input) {
   const existing = id ? store.getJob(id) : null;
   if (existing) return existing;
 
+  const { job, created } = store.createDispatchedJob(id, () => resolveJobInput(store, input));
+  if (created) publish(job.target_agent, "job.created", job);
+  return job;
+}
+
+function resolveJobInput(store, input) {
   validateIdentifier(input.kind, "kind");
   validateAgentId(input.requested_by, "requested_by");
   if (input.target_agent !== undefined && input.target_agent !== null) validateAgentId(input.target_agent, "target_agent");
@@ -52,14 +58,8 @@ export function dispatchJob({ store, publish }, input) {
 
   const requiredCapability = requiredCapabilityForJob({ kind: input.kind, capability: input.capability, payload });
   const requiredKind = requiredAgentKindForJob(input.kind, payload);
-  const targetAgent = input.target_agent ?? (input.source_host ? store.findAgentForHost(input.source_host, requiredCapability, { kind: requiredKind })?.id : null);
-  if (!targetAgent) throw requestError("no target agent is registered", 409);
-  if (!store.agentSupports(targetAgent, requiredCapability)) throw requestError("target agent does not provide the required capability", 409);
-  if (requiredKind && store.getAgent(targetAgent)?.kind !== requiredKind) {
-    throw requestError(`workflow tasks require a ${requiredKind} agent`, 409);
-  }
-  const job = store.createJob({
-    id,
+  const targetAgent = resolveTargetAgent(store, input, requiredCapability, requiredKind);
+  return {
     kind: input.kind,
     requiredCapability,
     maxAttempts: input.max_attempts,
@@ -68,9 +68,22 @@ export function dispatchJob({ store, publish }, input) {
     sourceHost: input.source_host,
     targetHost: input.target_host,
     payload
-  });
-  publish(job.target_agent, "job.created", job);
-  return job;
+  };
+}
+
+function resolveTargetAgent(store, input, requiredCapability, requiredKind) {
+  if (input.target_agent) {
+    if (!store.agentSupports(input.target_agent, requiredCapability)) {
+      throw requestError("target agent does not provide the required capability", 409);
+    }
+    if (requiredKind && store.getAgent(input.target_agent)?.kind !== requiredKind) {
+      throw requestError(`workflow tasks require a ${requiredKind} agent`, 409);
+    }
+    return input.target_agent;
+  }
+  const target = input.source_host && store.findAgentForHost(input.source_host, requiredCapability, { kind: requiredKind });
+  if (!target) throw requestError("no target agent is registered", 409);
+  return target.id;
 }
 
 function requireString(value, field) {

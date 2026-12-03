@@ -264,23 +264,35 @@ export class Store {
 
   #withAgentJobRecovery(id, write) {
     // Sample liveness after taking the write lock, before a renewal can hide an expired registration.
-    this.db.exec("BEGIN IMMEDIATE");
-    let recovered = [];
-    let result;
-    try {
+    const { recovered, result } = this.#withWriteTransaction(() => {
       const time = Date.now();
       const timestamp = new Date(time).toISOString();
       const current = this.db.prepare("SELECT status, last_seen FROM agents WHERE id = ?").get(id);
       const expired = current && effectiveAgentStatus(current, staleAgentCutoff(AGENT_STALE_AGE_MS, time)) === "offline";
-      if (expired) recovered = this.#requeueJobs(timestamp, id);
-      result = write(timestamp, expired);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+      const recovered = expired ? this.#requeueJobs(timestamp, id) : [];
+      return { recovered, result: write(timestamp, expired) };
+    });
     for (const job of recovered) this.onRecoveredJob?.(job, id);
     return result;
+  }
+
+  #withWriteTransaction(write) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = write();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch (rollbackError) {
+        // SQLite can already have rolled back after a full-database error.
+        if (rollbackError.message !== "cannot rollback - no transaction is active") {
+          throw new AggregateError([error, rollbackError], error.message);
+        }
+      }
+      throw error;
+    }
   }
 
   getAgent(id) {
@@ -519,6 +531,14 @@ export class Store {
       ).run(now(), id);
     }
     return this.getMessage(id);
+  }
+
+  createDispatchedJob(id, resolveInput) {
+    return this.#withWriteTransaction(() => {
+      const existing = id ? this.getJob(id) : null;
+      if (existing) return { job: existing, created: false };
+      return { job: this.createJob({ ...resolveInput(), id }), created: true };
+    });
   }
 
   createJob({ id, kind, requiredCapability = null, maxAttempts = 3, requestedBy, targetAgent = null, sourceHost = null, targetHost = null, payload = {} }) {

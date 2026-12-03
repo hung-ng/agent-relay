@@ -197,13 +197,12 @@ export class Worker {
       if (active.attempts === Infinity) continue;
       try {
         const job = await this.readJobForRecovery(id);
-        if (job.status !== "running" || job.claimed_by !== this.agentId || !matchesJobAttempt(job, active)) {
+        if (job?.status !== "running" || job.claimed_by !== this.agentId || !matchesJobAttempt(job, active)) {
           active.controller.abort();
         }
       } catch (error) {
-        if (error.status === 404) active.controller.abort();
-        else if (this.stopped) throw error;
-        else errors.push(error);
+        if (this.stopped) throw error;
+        errors.push(error);
       }
     }
     throwRecoveryErrors(errors);
@@ -229,10 +228,7 @@ export class Worker {
     for (const [id, outcome] of [...this.jobOutcomes]) {
       if (this.activeJobs.has(id) || this.jobOutcomes.get(id) !== outcome) continue;
       try {
-        const job = await this.readJobForRecovery(id).catch((error) => {
-          if (error.status !== 404) throw error;
-          return null;
-        });
+        const job = await this.readJobForRecovery(id);
         if (this.activeJobs.has(id) || this.jobOutcomes.get(id) !== outcome) continue;
         if (job?.status !== "running" || job.claimed_by !== this.agentId || !matchesJobAttempt(job, outcome)) {
           this.jobOutcomes.delete(id);
@@ -249,7 +245,13 @@ export class Worker {
   }
 
   async readJobForRecovery(id) {
-    const response = await this.request(`/v1/jobs/${encodeURIComponent(id)}`);
+    let response;
+    try {
+      response = await this.request(`/v1/jobs/${encodeURIComponent(id)}`);
+    } catch (error) {
+      if (isMissingJob(error)) return null;
+      throw error;
+    }
     const job = response?.job;
     if (job?.id !== id || !["queued", "running", "completed", "failed", "cancelled"].includes(job.status)
         || !Number.isSafeInteger(job.attempts) || job.attempts < 0) {
@@ -614,12 +616,12 @@ export class Worker {
         }
         if (claimed.claim_token != null) validateIdentifier(claimed.claim_token, "job claim token");
       } catch (error) {
-        if ([404, 409].includes(error.status)) {
+        if (isMissingJob(error) || (error.status === 409 && error.message === "job is not available")) {
           this.jobOutcomes.delete(job.id);
           return;
         }
         const claimMayHaveReachedRelay = claimed !== undefined
-          || error.status === undefined || error.status === 502 || error.status === 504;
+          || error.status === undefined || [404, 409, 502, 504].includes(error.status);
         // Attempt zero may have been observed before the claim reached the relay.
         replayClaim = claimMayHaveReachedRelay && active.lastQueuedAttempt > 0;
         throw error;
@@ -748,6 +750,11 @@ function throwRecoveryErrors(errors) {
 
 function matchesJobAttempt(job, { attempts, claimToken }) {
   return job.attempts === attempts && (job.claim_token ?? null) === (claimToken ?? null);
+}
+
+function isMissingJob(error) {
+  // An intermediary can return 404 for the route while the job still exists.
+  return error?.status === 404 && error.message === "job not found";
 }
 
 export function agentTaskArgs(command, payload = {}) {

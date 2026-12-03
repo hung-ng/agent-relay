@@ -121,7 +121,7 @@ Workers send their identity in the `X-Agent-Id` header. The server checks that h
 
 Current workers claim jobs with `claim_token_version: 1` and include the returned `claim_token` when completing or failing the job. An expired attempt cannot change a newer attempt. Legacy claims remain supported for staged upgrades, but workers need the current claim protocol for this protection.
 
-Jobs require a capability. The HTTP API uses `kind` as the capability by default, or accepts an explicit `capability` field. Host-based dispatch selects only online agents that advertise that capability. The coordinator checks liveness, capability, and worker kind when it writes a claim.
+Jobs require a capability. The HTTP API uses `kind` as the capability by default, or accepts an explicit `capability` field. Host-based dispatch selects only online agents that advertise that capability. Dispatch and claim both check worker eligibility in the SQLite write transaction.
 
 Jobs retry up to three times by default. Set `max_attempts` from 1 to 10 when creating a job. A job returns to `queued` after a failed attempt or when its worker goes offline, and becomes `failed` after the final attempt, which gives callers a dead-letter state to inspect.
 
