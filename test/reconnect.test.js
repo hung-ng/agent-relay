@@ -515,3 +515,141 @@ test("worker replay keeps incompatible workflows queued after a kind change", as
     assert.equal(job.attempts, 0);
   }
 });
+
+test("a worker resends a lost workflow result after its registration changes kind", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 9, 23) });
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  let deliveries = 0;
+  const requests = mockTransport(t, app, () => 0, (route) => route.endsWith("/complete") && deliveries++ === 0);
+  let executions = 0;
+  worker.runAgentTask = async () => { executions += 1; return { stdout: "result" }; };
+
+  await worker.register();
+  const { job } = await jsonRequest(app, "POST", "/v1/jobs", {
+    id: "workflow", kind: "agent.task", requested_by: "operator", target_agent: "worker",
+    payload: { workflow: "review", prompt: "inspect" }
+  });
+  const route = `/v1/jobs/${job.id}`;
+  const lostResult = assert.rejects(worker.handleJob(job), /request timed out/);
+  await nextTurn();
+  await advanceTime(t, 30_000);
+  await lostResult;
+  assert.equal((await jsonRequest(app, "GET", route)).job.status, "running");
+
+  await jsonRequest(app, "POST", "/v1/agents/register", {
+    id: "worker", host_id: "host", kind: "claude", capabilities: ["agent.task"]
+  });
+  await worker.heartbeat();
+  await worker.drainPromise;
+
+  const completed = (await jsonRequest(app, "GET", route)).job;
+  assert.equal(completed.status, "completed");
+  assert.deepEqual(completed.result, { stdout: "result" });
+  assert.equal(executions, 1);
+  assert.equal(deliveries, 2);
+  assert.equal(requests.filter(({ path }) => path === `${route}/claim`).length, 1);
+});
+
+test("resending a cached failure wakes the worker for the next attempt", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 9, 23) });
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { log() {}, error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  let failures = 0;
+  const requests = mockTransport(t, app, () => 0, (route) => route.endsWith("/fail") && failures++ === 0);
+  let executions = 0;
+  worker.runAgentTask = async () => {
+    if (++executions === 1) throw new Error("try again");
+    return { stdout: "result" };
+  };
+
+  await worker.start();
+  await nextTurn();
+  const { job } = await jsonRequest(app, "POST", "/v1/jobs", {
+    id: "retry", kind: "agent.task", requested_by: "operator", target_agent: "worker",
+    payload: { prompt: "work" }
+  });
+  const route = `/v1/jobs/${job.id}`;
+  await nextTurn();
+  await advanceTime(t, 30_000);
+  await worker.drainPromise;
+  assert.equal((await jsonRequest(app, "GET", route)).job.status, "running");
+
+  await worker.reconcileCachedJobOutcomes();
+  await nextTurn();
+  await worker.drainPromise;
+
+  const completed = (await jsonRequest(app, "GET", route)).job;
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.attempts, 2);
+  assert.deepEqual(requests.map(({ path }) => path).filter((path) => path.startsWith(`${route}/`)), [
+    `${route}/claim`, `${route}/fail`, `${route}/fail`, `${route}/claim`, `${route}/complete`
+  ]);
+});
+
+test("pending work replays a requeued job while its old result is waiting to send", async (t) => {
+  for (const reconcile of [true, false]) {
+    await t.test(reconcile ? "reconciliation discards the old result" : "the relay rejects the old result", async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 9, 23) });
+      const app = createServer({ dbPath: ":memory:", token: "" });
+      const worker = new Worker({
+        serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+        logger: { log() {}, error() {} }
+      });
+      const releaseMessage = Promise.withResolvers();
+      t.after(async () => { releaseMessage.resolve(); await worker.stop(); app.close(); });
+      const route = "/v1/jobs/requeued";
+      let deliveries = 0;
+      const requests = mockTransport(t, app, () => 0, (path) => path === `${route}/complete` && deliveries++ === 0);
+      const messageStarted = Promise.withResolvers();
+      let executions = 0;
+      worker.runAgentTask = async ({ prompt }) => {
+        if (prompt === "hold the work queue") {
+          messageStarted.resolve();
+          await releaseMessage.promise;
+          return { stdout: "reply" };
+        }
+        return { stdout: `attempt ${++executions}` };
+      };
+
+      await worker.register();
+      const { job } = await jsonRequest(app, "POST", "/v1/jobs", {
+        id: "requeued", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: "work" }
+      });
+      const lostResult = assert.rejects(worker.handleJob(job), /request timed out/);
+      await nextTurn();
+      await advanceTime(t, 30_000);
+      await lostResult;
+
+      const message = app.store.createMessage({
+        sender: "operator", recipient: "worker", type: "request", payload: { body: "hold the work queue" }
+      });
+      worker.enqueueWork("message", message);
+      await messageStarted.promise;
+      await worker.reconcileCachedJobOutcomes();
+
+      app.store.markStale(0);
+      assert.deepEqual(app.store.requeueStaleJobs().map(({ id }) => id), [job.id]);
+      await worker.sendHeartbeat();
+      await worker.replayPending();
+      if (reconcile) await worker.reconcileCachedJobOutcomes();
+      releaseMessage.resolve();
+      await worker.drainPromise;
+
+      const completed = (await jsonRequest(app, "GET", route)).job;
+      assert.equal(completed.status, "completed");
+      assert.equal(completed.attempts, 2);
+      assert.deepEqual(completed.result, { stdout: "attempt 2" });
+      assert.equal(executions, 2);
+      assert.equal(deliveries, reconcile ? 2 : 3);
+      assert.equal(requests.filter(({ path }) => path === "/v1/pending").length, 1);
+    });
+  }
+});

@@ -651,18 +651,25 @@ test("scheduled stale maintenance retries after a database write lock", async (t
     app.close();
     await rm(root, { recursive: true, force: true });
   });
-  app.store.db.exec("PRAGMA busy_timeout = 0");
+  const timeout = () => app.store.db.prepare("PRAGMA busy_timeout").get().timeout;
+  const markStale = app.store.markStale.bind(app.store);
+  t.mock.method(app.store, "markStale", (...args) => {
+    assert.equal(timeout(), 0);
+    return markStale(...args);
+  });
   app.store.registerAgent({ id: "worker", hostId: "host" });
   const job = app.store.createJob({ kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
   app.store.claimJob(job.id, "worker");
   otherWriter.exec("BEGIN IMMEDIATE");
 
   t.mock.timers.tick(60_000);
+  assert.equal(timeout(), 5000);
   assert.equal(app.store.getAgent("worker").status, "online");
   assert.equal(app.store.getJob(job.id).status, "running");
 
   otherWriter.exec("ROLLBACK");
   t.mock.timers.tick(15_000);
+  assert.equal(timeout(), 5000);
   assert.equal(app.store.getAgent("worker").status, "offline");
   assert.equal(app.store.getJob(job.id).status, "queued");
 });

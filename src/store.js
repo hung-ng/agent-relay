@@ -231,6 +231,17 @@ export class Store {
     ).run(staleAgentCutoff(maxAgeMs)).changes;
   }
 
+  refreshStaleJobs({ waitForLock = true } = {}) {
+    const timeout = waitForLock ? 0 : this.db.prepare("PRAGMA busy_timeout").get().timeout;
+    if (timeout) this.db.exec("PRAGMA busy_timeout = 0");
+    try {
+      this.markStale();
+      return this.requeueStaleJobs();
+    } finally {
+      if (timeout) this.db.exec(`PRAGMA busy_timeout = ${timeout}`);
+    }
+  }
+
   requeueStaleJobs() {
     // SQLite truncates legacy NUL IDs on read. Use row IDs for maintenance.
     const rows = this.db.prepare(`
