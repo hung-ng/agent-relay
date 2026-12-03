@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runProbe } from "./probes.js";
 import { isRetryableRelayError, normalizeRelayBaseUrl, requestJson, retryAfterDelayMs, stringifyRelayJson } from "./http.js";
 import { messageTypeExpectsReply, normalizeCapabilities } from "./routing.js";
-import { replyIdForMessage, validateAgentId, validateIdentifier } from "./identifiers.js";
+import { replyIdForMessage, validateAgentId, validateIdentifier, validateRecordId } from "./identifiers.js";
 import { runTaskProcess } from "./task-process.js";
 
 export { runProcess } from "./task-process.js";
@@ -459,11 +459,26 @@ export class Worker {
       if (isRetryableRelayError(error)) this.pendingReplayRetryAt = retryDeadline(error) ?? 0;
       throw error;
     });
+    if (!pending || typeof pending !== "object" || Array.isArray(pending) ||
+        (pending.next != null && (typeof pending.next !== "object" || Array.isArray(pending.next)))) {
+      throw new Error("relay returned an invalid pending work response");
+    }
     const scopes = [["messages", "message"], ["jobs", "job"]];
+    const errors = [];
     if (this.replayJobsFirst) scopes.reverse();
     for (const [field, type] of scopes) {
-      this.pendingCursors[field] = this.enqueuePendingPage(type, pending[field] ?? [], this.pendingCursors[field], pending.next?.[field]);
+      if (pending[field] === undefined) continue;
+      const next = pending.next?.[field];
+      let items;
+      try {
+        items = validatePendingPage(pending[field], next, type);
+      } catch (error) {
+        errors.push(new Error(`relay returned an invalid pending ${field} page`, { cause: error }));
+        continue;
+      }
+      this.pendingCursors[field] = this.enqueuePendingPage(type, items, this.pendingCursors[field], next);
     }
+    throwRecoveryErrors(errors);
   }
 
   enqueuePendingPage(type, items, cursor, next) {
@@ -853,6 +868,24 @@ function formatMessageBody(payload) {
   } catch {
     return stringifyRelayJson(body);
   }
+}
+
+function validatePendingPage(items, next, type) {
+  const validCursor = (value) => value == null || (typeof value === "string" && value.length > 0);
+  if (!Array.isArray(items) || !validCursor(next)) throw new Error("invalid pending records or continuation");
+  const paged = next !== undefined || items.some((item) => item?.cursor != null);
+  return items.filter((item) => {
+    if (typeof item?.id !== "string" || !validCursor(item.cursor)) throw new Error("invalid pending record");
+    try {
+      // Older coordinators may still serve records wider than today's ID limits.
+      validateRecordId(item.id, `pending ${type} id`, Infinity);
+      return true;
+    } catch (error) {
+      // Unpaged legacy receipts can contain unaddressable IDs alongside valid work.
+      if (paged || error.status !== 400) throw error;
+      return false;
+    }
+  });
 }
 
 function throwRecoveryErrors(errors) {

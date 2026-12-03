@@ -112,17 +112,22 @@ test("MCP rejects malformed methods and tool arguments without throwing", async 
   assert.equal(store.db.prepare("SELECT count(*) AS count FROM messages").get().count, 0);
 });
 
-test("MCP message retries publish to the original recipient", async (t) => {
+test("MCP message retries return the original receipt and publish only on creation", async (t) => {
   const store = new Store(":memory:");
   t.after(() => store.close());
   const published = [];
   const handler = createMcpHandler({ store, publish: (...args) => published.push(args) });
+  const receipts = [];
   for (const recipient of ["original", "other"]) {
+    const response = responseFor();
     await handler(requestFor({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
       name: "send_message", arguments: { id: "stable", sender: "sender", recipient, body: "hi" }
-    } }), responseFor());
+    } }), response);
+    receipts.push(JSON.parse(response.body).result.structuredContent);
   }
-  assert.deepEqual(published.map(([recipient]) => recipient), ["original", "original"]);
+  assert.equal(receipts[0].recipient, "original");
+  assert.deepEqual(receipts[1], receipts[0]);
+  assert.deepEqual(published, [["original", "message.created", receipts[0]]]);
 });
 
 test("MCP array and null tool results remain valid text-only results", async (t) => {

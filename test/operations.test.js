@@ -2248,7 +2248,8 @@ test("store startup waits for short locks before enabling WAL", { timeout: 10000
       exited.then(() => assert.fail(`store exited before opening: ${stderr}`))
     ]);
     await delay(150);
-    holder.exec("COMMIT");
+    // The child can briefly hold a read lock during WAL promotion.
+    holder.exec("PRAGMA busy_timeout = 2000; COMMIT");
     const [code] = await exited;
 
     assert.equal(code, 0, stderr);

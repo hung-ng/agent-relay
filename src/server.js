@@ -107,8 +107,9 @@ export function createServer({
           type: body.type,
           conversationId: body.conversation_id,
           payload: body.payload ?? { body: body.body }
+        }, {
+          onCreated: (message) => publish(message.recipient, "message.created", message)
         });
-        publish(message.recipient, "message.created", message);
         return sendJson(response, 201, { message });
       }
       if (url.pathname === "/v1/messages" && request.method === "GET") {
@@ -187,13 +188,13 @@ export function createServer({
         if (action !== "cancel" && actor !== existing.target_agent && actor !== existing.claimed_by) {
           return sendJson(response, 403, { error: "agent is not authorized for this job" });
         }
+        const onTransition = publishJobEvent;
         const job = action === "complete"
-          ? store.completeJobBy(id, body.result, actor, body.claim_token)
+          ? store.completeJobBy(id, body.result, actor, body.claim_token, { onTransition })
           : action === "fail"
-            ? store.failJobBy(id, body.error, actor, body.claim_token, { retryable: body.retryable })
-            : store.cancelJob(id);
+            ? store.failJobBy(id, body.error, actor, body.claim_token, { retryable: body.retryable, onTransition })
+            : store.cancelJob(id, { onTransition });
         if (!job) return sendJson(response, 409, { error: "job claim is no longer current" });
-        publishJobEvent(job);
         return sendJson(response, 200, { job });
       }
       return sendJson(response, 404, { error: "not found" });

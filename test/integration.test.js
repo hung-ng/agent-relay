@@ -47,6 +47,85 @@ async function waitUntil(predicate, timeoutMs = 5000) {
   }
 }
 
+async function recordWorkerEvents(t, { app, serverUrl }) {
+  const events = [];
+  app.server.prependListener("request", (incoming, outgoing) => {
+    if (!incoming.url.startsWith("/v1/events?")) return;
+    const write = outgoing.write;
+    outgoing.write = (chunk, ...args) => {
+      if (chunk.startsWith("event: ") && !chunk.startsWith("event: ready\n")) {
+        const [event, data] = chunk.split("\n", 2);
+        events.push([event.slice("event: ".length), JSON.parse(data.slice("data: ".length)).id]);
+      }
+      return write.call(outgoing, chunk, ...args);
+    };
+  });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const response = await fetch(`${serverUrl}/v1/events?agent_id=worker`, {
+    headers: { authorization: "Bearer integration-token", "x-agent-id": "worker" },
+    signal: controller.signal
+  });
+  assert.equal(response.status, 200);
+  return events;
+}
+
+test("HTTP and MCP message retries confirm the stored record without a new notification", async (t) => {
+  const relay = await startRelay(t, { worker: false });
+  const { request } = relay;
+  const events = await recordWorkerEvents(t, relay);
+  const httpSend = async (body) => (await request("/v1/messages", { method: "POST", body })).message;
+  const mcpSend = async (body) => (await request("/mcp", { method: "POST", body: {
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send_message", arguments: body }
+  } })).result.structuredContent;
+
+  for (const [id, send, retry] of [["http", httpSend, mcpSend], ["mcp", mcpSend, httpSend]]) {
+    const input = { id, sender: "operator", recipient: "worker", body: "original" };
+    const created = await send(input);
+    assert.equal(created.payload.body, "original");
+    assert.deepEqual(await retry({ ...input, body: "changed" }), created);
+    assert.deepEqual(await send({ ...input, body: "changed again" }), created);
+  }
+  assert.deepEqual(events, [["message.created", "http"], ["message.created", "mcp"]]);
+});
+
+test("job receipt retries publish only genuine state transitions", async (t) => {
+  const relay = await startRelay(t, { worker: false });
+  const { request, dispatch } = relay;
+  const events = await recordWorkerEvents(t, relay);
+  await request("/v1/agents/register", { method: "POST", body: {
+    id: "worker", host_id: "host", kind: "codex", capabilities: ["agent.task"]
+  } });
+  const post = (id, action, body) => request(`/v1/jobs/${id}/${action}`, {
+    method: "POST", headers: { "x-agent-id": "worker" }, body
+  });
+  const claim = (id) => post(id, "claim", { agent_id: "worker", claim_token_version: 1 });
+  const expected = [];
+  for (const [action, status, payload] of [
+    ["complete", "completed", { result: { stdout: "done" } }],
+    ["fail", "failed", { error: "permanent", retryable: false }],
+    ["cancel", "cancelled", {}]
+  ]) {
+    const { job } = await dispatch("work", { id: action });
+    assert.deepEqual(await dispatch("changed", { id: action }), { job });
+    const { job: running } = await claim(action);
+    const body = { ...payload, claim_token: running.claim_token };
+    const receipt = await post(action, action, body);
+    assert.equal(receipt.job.status, status);
+    assert.deepEqual(await post(action, action, body), receipt);
+    if (action === "cancel") assert.deepEqual(await post(action, "complete", body), receipt);
+    expected.push(["job.created", action], [`job.${status}`, action]);
+  }
+
+  await dispatch("work again", { id: "retry" });
+  const { job: running } = await claim("retry");
+  const failure = { error: "temporary", claim_token: running.claim_token };
+  assert.equal((await post("retry", "fail", failure)).job.status, "queued");
+  await assert.rejects(post("retry", "fail", failure), { status: 409 });
+  expected.push(["job.created", "retry"], ["job.created", "retry"]);
+  assert.deepEqual(events, expected);
+});
+
 test("HTTP and MCP bound nesting before writes and return compact boundary records", { timeout: 10_000 }, async (t) => {
   const { app, serverUrl, request } = await startRelay(t, { worker: false });
   const nested = depth => '{"n":'.repeat(depth) + "null" + "}".repeat(depth);

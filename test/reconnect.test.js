@@ -835,6 +835,106 @@ test("failed job status reads still replay cached replies and pending work", asy
   assert.equal(worker.jobOutcomes.get("cached-job"), outcome);
 });
 
+test("a malformed pending page preserves its cursor while the other page replays", async (t) => {
+  for (const { name, field, items, next } of [
+    { name: "a string instead of a message page", field: "messages", items: "maintenance" },
+    { name: "an object instead of a job page", field: "jobs", items: { id: "7" } },
+    { name: "a numeric job ID", field: "jobs", items: [{ id: 7 }] },
+    { name: "a dot ID with a page cursor", field: "jobs", items: [{ id: ".", cursor: "7.18" }] },
+    { name: "a dot ID on the last page", field: "jobs", items: [{ id: "." }], next: null },
+    { name: "a non-string item cursor", field: "jobs", items: [{ id: "7", cursor: 123 }] },
+    { name: "a non-string next cursor", field: "messages", items: [{ id: "pending-message" }], next: 123 }
+  ]) await t.test(name, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+      logger: { log() {}, error() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    const message = app.store.createMessage({ id: "pending-message", sender: "operator", recipient: "worker", type: "notice" });
+    const job = app.store.createJob({
+      id: "7", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "work" }
+    });
+    const pending = { messages: [{ id: message.id }], jobs: [{ id: job.id }] };
+    const cursors = { messages: "1.3", jobs: "4.6" };
+    const requestedCursors = [];
+    t.mock.method(globalThis, "fetch", (url, options) => {
+      const request = new URL(url);
+      if (request.pathname === "/v1/pending") {
+        requestedCursors.push(request.searchParams.get(`${field}_after`));
+        return Response.json(requestedCursors.length === 1 ? { ...pending, [field]: items, next: { [field]: next } } : pending);
+      }
+      return relayFetch(url, options);
+    });
+    const execute = t.mock.method(worker, "runAgentTask", async () => ({ stdout: "ran once" }));
+    await worker.register();
+    worker.pendingCursors = { ...cursors };
+    worker.replayJobsFirst = field === "jobs";
+
+    await assert.rejects(worker.replayPending(), new RegExp(`invalid pending ${field} page`));
+    await worker.drainPromise;
+    assert.equal(worker.pendingCursors[field], cursors[field]);
+    assert.equal(app.store.getMessage(message.id).status, field === "messages" ? "queued" : "acknowledged");
+    assert.equal(app.store.getJob(job.id).status, field === "jobs" ? "queued" : "completed");
+
+    await worker.replayPending();
+    await worker.drainPromise;
+    assert.deepEqual(requestedCursors, [cursors[field], cursors[field]]);
+    assert.equal(app.store.getMessage(message.id).status, "acknowledged");
+    assert.deepEqual(app.store.getJob(job.id).result, { stdout: "ran once" });
+    assert.equal(execute.mock.callCount(), 1);
+  });
+});
+
+test("legacy pending pages preserve an omitted lane and accept opaque continuations", async (t) => {
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+  t.after(() => worker.stop());
+  worker.pendingCursors.messages = "saved message cursor";
+  const replyId = `reply:${"x".repeat(4096)}`;
+  const legacyId = "y".repeat(4200);
+  const executed = [];
+  const continuations = [];
+  worker.handleJob = async ({ id }) => { executed.push(id); };
+  worker.handleMessage = async ({ id }) => { executed.push(id); };
+  worker.request = async (route) => {
+    const url = new URL(route, "http://bus");
+    continuations.push(url.searchParams.get("jobs_after"));
+    if (continuations.length === 1) return { jobs: [{ id: "first" }], next: { jobs: "opaque next" } };
+    if (continuations.length === 2) return { jobs: [{ id: "second" }] };
+    return {
+      messages: [{ id: "." }, { id: replyId }, { id: legacyId }],
+      jobs: [{ id: ".." }, { id: "third" }]
+    };
+  };
+
+  await worker.replayPending();
+  await worker.drainPromise;
+  assert.deepEqual(worker.pendingCursors, { messages: "saved message cursor", jobs: "opaque next" });
+  await worker.replayPending();
+  await worker.drainPromise;
+  assert.deepEqual(worker.pendingCursors, { messages: "saved message cursor", jobs: null });
+  assert.deepEqual(continuations, [null, "opaque next"]);
+  assert.deepEqual(executed, ["first", "second"]);
+  await worker.replayPending();
+  await worker.drainPromise;
+  assert.equal(worker.pendingCursors.messages, null);
+  assert.deepEqual(executed, ["first", "second", replyId, legacyId, "third"]);
+});
+
+test("a malformed pending response cannot reset either replay cursor", async (t) => {
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+  t.after(() => worker.stop());
+  const cursors = { messages: "1.10", jobs: "2.10" };
+  worker.pendingCursors = { ...cursors };
+  for (const response of [[], { messages: [], jobs: [], next: [] }]) {
+    worker.request = async () => response;
+    await assert.rejects(worker.replayPending(), /invalid pending work response/);
+    assert.deepEqual(worker.pendingCursors, cursors);
+  }
+});
+
 test("job status recovery honors Retry-After without delaying other jobs", async (t) => {
   for (const mode of ["cached result", "missed cancellation", "live cancellation"]) await t.test(mode, async (t) => {
     enableRegistrationTimers(t, Date.UTC(2026, 9, 23));

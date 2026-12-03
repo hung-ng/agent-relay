@@ -394,7 +394,7 @@ export class Store {
     return jobs;
   }
 
-  createMessage({ id, conversationId = null, sender, recipient, type = "message", payload }) {
+  createMessage({ id, conversationId = null, sender, recipient, type = "message", payload }, { onCreated } = {}) {
     const messageId = normalizeRecordId(id, "message id", MAX_ENCODED_REPLY_ID_LENGTH);
     const existing = this.getMessage(messageId);
     if (existing) return existing;
@@ -405,13 +405,15 @@ export class Store {
     validateAgentId(recipient, "recipient");
     if (conversationId !== null) validateIdentifier(conversationId, "conversation_id");
     const timestamp = now();
-    this.db.prepare(`
+    const insert = this.db.prepare(`
       INSERT INTO messages
         (id, conversation_id, sender, recipient, type, payload, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)
       ON CONFLICT(id) DO NOTHING
     `).run(messageId, conversationId, sender, recipient, normalizedType, JSON.stringify(payload ?? {}), timestamp);
-    return this.getMessage(messageId);
+    const message = this.getMessage(messageId);
+    if (insert.changes > 0 && message) onCreated?.(message);
+    return message;
   }
 
   getMessage(id) {
@@ -635,31 +637,34 @@ export class Store {
     return this.#finishJob(id, "completed", { result });
   }
 
-  completeJobBy(id, result, agentId, claimToken = null) {
+  completeJobBy(id, result, agentId, claimToken = null, { onTransition } = {}) {
     validateAgentId(agentId);
-    return this.#finishJob(id, "completed", { result }, agentId, claimToken);
+    return this.#finishJob(id, "completed", { result }, agentId, claimToken, onTransition);
   }
 
   failJob(id, error, { retryable = true } = {}) {
     return this.#finishJob(id, "failed", { error, retryable });
   }
 
-  failJobBy(id, error, agentId, claimToken = null, { retryable = true } = {}) {
+  failJobBy(id, error, agentId, claimToken = null, { retryable = true, onTransition } = {}) {
     validateAgentId(agentId);
-    return this.#finishJob(id, "failed", { error, retryable }, agentId, claimToken);
+    return this.#finishJob(id, "failed", { error, retryable }, agentId, claimToken, onTransition);
   }
 
-  #finishJob(id, status, values, agentId = null, claimToken = null) {
+  #finishJob(id, status, values, agentId = null, claimToken = null, onTransition) {
     if (claimToken !== null) validateIdentifier(claimToken, "claim_token");
     const existing = this.getJob(id);
     if (!existing || (agentId && existing.claimed_by !== agentId)) return null;
     if (agentId && existing.claim_token !== claimToken) return null;
     if (existing.status !== "running") return existing;
-    if (!agentId) return this.#recordJobOutcome(existing, status, values, now());
-    return this.#withAgentJobRecovery(agentId, (timestamp, expired) => {
+    if (!agentId) return this.#recordJobOutcome(existing, status, values, now()).job;
+    const { job, changed } = this.#withAgentJobRecovery(agentId, (timestamp, expired) => {
       // Another writer may already have saved this attempt's result before the registration expired.
-      return expired ? this.#confirmJobOutcome(existing, false) : this.#recordJobOutcome(existing, status, values, timestamp);
+      if (expired) return { job: this.#confirmJobOutcome(existing, false), changed: false };
+      return this.#recordJobOutcome(existing, status, values, timestamp);
     });
+    if (changed && job) onTransition?.(job);
+    return job;
   }
 
   #recordJobOutcome(existing, status, values, timestamp) {
@@ -688,7 +693,8 @@ export class Store {
         `).run(error, ...claim);
       }
     }
-    return this.#confirmJobOutcome(existing, outcome.changes > 0);
+    const changed = outcome.changes > 0;
+    return { job: this.#confirmJobOutcome(existing, changed), changed };
   }
 
   #confirmJobOutcome(existing, written) {
@@ -698,14 +704,16 @@ export class Store {
     return current;
   }
 
-  cancelJob(id) {
+  cancelJob(id, { onTransition } = {}) {
     validateRecordId(id, "job id");
     const timestamp = now();
-    this.db.prepare(`
+    const update = this.db.prepare(`
       UPDATE jobs SET status = 'cancelled', completed_at = ?
       WHERE id = ? AND status IN ('queued', 'running')
     `).run(timestamp, id);
-    return this.getJob(id);
+    const job = this.getJob(id);
+    if (update.changes > 0 && job) onTransition?.(job);
+    return job;
   }
 
   #agent(row, status = row.status) {

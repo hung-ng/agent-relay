@@ -220,16 +220,16 @@ async function callTool(name, args, { store, publish, signal }) {
       value = store.listAgents();
       break;
     case "send_message": {
-      const message = store.createMessage({
+      value = store.createMessage({
         id: args.id,
         sender: args.sender,
         recipient: args.recipient,
         type: args.type ?? "message",
         conversationId: args.conversation_id ?? null,
         payload: { body: args.body }
+      }, {
+        onCreated: (message) => publish(message.recipient, "message.created", message)
       });
-      publish(message.recipient, "message.created", message);
-      value = message;
       break;
     }
     case "get_inbox":

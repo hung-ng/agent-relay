@@ -111,7 +111,7 @@ Each worker executes one item at a time while continuing to read events. Every 1
 
 Workers keep up to 400 waiting IDs in memory. Pending replay can replace a newer live notification when the queue is full. Displaced work stays in SQLite for a later pass.
 
-Pending replay advances through a bounded sweep of messages and jobs, then starts again at the oldest work. A full page of failed deliveries can stay pending while later records get a chance to run. When the waiting queue fills, replay resumes at the first record it could not queue and shares newly available slots between messages and jobs. Workers use the original first-page behavior with older coordinators that do not return cursors.
+Pending replay advances through a bounded sweep of messages and jobs, then starts again at the oldest work. A full page of failed deliveries can stay pending while later records get a chance to run. A malformed page keeps its previous cursor, and the worker can still replay the other page in the response. When the waiting queue fills, replay resumes at the first record it could not queue and shares newly available slots between messages and jobs. On older coordinators, workers replay addressable records from the first page.
 
 On a temporary pending read failure, `Retry-After` sets a wait of up to five minutes before a recovery pass can try the read again. Workers continue processing live events during the wait.
 
@@ -214,7 +214,7 @@ curl -X POST http://127.0.0.1:8787/v1/messages \
   }'
 ```
 
-Message and job creation accepts an optional caller-supplied `id`. Reuse that ID when retrying a request after a network timeout; the relay returns the original record instead of creating a duplicate.
+Message and job creation accept an optional caller-supplied `id`. Reuse that ID when retrying after a network timeout to retrieve the original record. Creation and job outcome requests publish notifications for their committed state changes.
 
 ## Extend the worker
 

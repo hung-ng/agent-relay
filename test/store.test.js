@@ -290,6 +290,66 @@ test("claim checks remain atomic when another database connection retries a job"
   assert.equal(current.result, null);
 });
 
+test("notification callbacks report the winning committed write across database connections", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-notification-race-"));
+  const filename = path.join(root, "relay.db");
+  const first = new Store(filename);
+  const second = new Store(filename);
+  t.after(async () => { first.close(); second.close(); await rm(root, { recursive: true, force: true }); });
+
+  const message = { id: "race", sender: "operator", recipient: "worker" };
+  const getMessage = first.getMessage.bind(first);
+  const unexpectedNotice = () => assert.fail("the losing writer published a notification");
+  const notices = [];
+  t.mock.method(first, "getMessage", (id) => {
+    const snapshot = getMessage(id);
+    second.createMessage({ ...message, payload: { body: "winner" } }, {
+      onCreated(created) {
+        assert.deepEqual(getMessage(id), created);
+        notices.push(created.id);
+      }
+    });
+    return snapshot;
+  }, { times: 1 });
+  const stored = first.createMessage(message, { onCreated: unexpectedNotice });
+  assert.deepEqual(stored.payload, { body: "winner" });
+
+  first.registerAgent({ id: "worker", hostId: "host" });
+  const job = first.createJob({ kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  const claim = first.claimJob(job.id, "worker");
+  const getJob = first.getJob.bind(first);
+  const finishFromSecond = () => second.completeJobBy(job.id, { winner: true }, "worker", claim.claim_token, {
+    onTransition(completed) {
+      assert.deepEqual(getJob(job.id), completed);
+      notices.push(completed.id);
+    }
+  });
+  t.mock.method(first, "getJob", (id) => {
+    const snapshot = getJob(id);
+    finishFromSecond();
+    return snapshot;
+  }, { times: 1 });
+  const receipt = first.completeJobBy(job.id, { loser: true }, "worker", claim.claim_token, { onTransition: unexpectedNotice });
+  assert.deepEqual(receipt.result, { winner: true });
+  assert.deepEqual(first.cancelJob(job.id, { onTransition: unexpectedNotice }), receipt);
+
+  const cancellation = first.createJob({ kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  const active = first.claimJob(cancellation.id, "worker");
+  const prepare = first.db.prepare.bind(first.db);
+  t.mock.method(first.db, "prepare", (sql) => {
+    if (sql.includes("UPDATE jobs SET status = 'cancelled'")) {
+      second.completeJobBy(cancellation.id, { wonBeforeCancel: true }, "worker", active.claim_token, {
+        onTransition(completed) { notices.push(completed.id); }
+      });
+    }
+    return prepare(sql);
+  }, { times: 1 });
+  const alreadyCompleted = first.cancelJob(cancellation.id, { onTransition: unexpectedNotice });
+  assert.equal(alreadyCompleted.status, "completed");
+  assert.deepEqual(alreadyCompleted.result, { wonBeforeCancel: true });
+  assert.deepEqual(notices, [stored.id, job.id, cancellation.id]);
+});
+
 test("an outcome cannot confirm a claim requeued during renewal", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 23) });
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-renewal-race-"));
