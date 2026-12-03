@@ -115,6 +115,7 @@ test("an expired job attempt cannot finish or fail a newer attempt", (t) => {
   const first = store.claimJob(job.id, "worker");
   store.db.prepare("UPDATE agents SET status = 'offline' WHERE id = ?").run("worker");
   store.requeueStaleJobs();
+  store.heartbeat("worker");
   const second = store.claimJob(job.id, "worker");
 
   assert.ok(first.claim_token);
@@ -241,6 +242,29 @@ test("claim checks remain atomic when another database connection retries a job"
   assert.equal(current.status, "running");
   assert.equal(current.attempts, 2);
   assert.equal(current.result, null);
+});
+
+test("an outcome cannot confirm a claim requeued during renewal", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 23) });
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-renewal-race-"));
+  const filename = path.join(root, "relay.db");
+  const first = new Store(filename);
+  const second = new Store(filename);
+  t.after(async () => { first.close(); second.close(); await rm(root, { recursive: true, force: true }); });
+  first.registerAgent({ id: "worker", hostId: "host" });
+  const job = first.createJob({ kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  const claim = first.claimJob(job.id, "worker");
+  t.mock.timers.tick(45_001);
+  const getJob = first.getJob.bind(first);
+  t.mock.method(first, "getJob", (id) => {
+    const running = getJob(id);
+    second.heartbeat("worker");
+    return running;
+  }, { times: 1 });
+
+  assert.equal(first.completeJobBy(job.id, { stale: true }, "worker", claim.claim_token), null);
+  assert.equal(second.getJob(job.id).status, "queued");
+  assert.equal(second.getJob(job.id).attempts, 1);
 });
 
 function invalidIdentifier(operation, field) {

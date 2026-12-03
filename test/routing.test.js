@@ -2,6 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "../src/server.js";
 import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Store } from "../src/store.js";
 
 function requestFor(method, url, body, headers = {}) {
   return {
@@ -262,9 +266,10 @@ test("untargeted jobs replay for their claimant and recover when the claimant go
 
   await t.test("stale claims requeue or fail according to the attempt limit", async () => {
     const expired = app.store.getJob("retry");
-    t.mock.timers.tick(45_001);
+    t.mock.timers.tick(45_000);
     const heartbeat = await jsonRequest(app, "POST", "/v1/agents/online/heartbeat", undefined, { "x-agent-id": "online" });
     assert.equal(heartbeat.response.status, 200);
+    t.mock.timers.tick(1);
     assert.deepEqual(app.store.refreshStaleJobs().map(({ id, status }) => [id, status]).sort(), [
       ["exhausted", "failed"], ["retry", "queued"]
     ]);
@@ -289,6 +294,66 @@ test("untargeted jobs replay for their claimant and recover when the claimant go
     assert.notEqual(retry.value.job.claim_token, expired.claim_token);
     assert.equal(retry.value.job.retry_agent, undefined);
     assert.deepEqual(await pending("expiring"), []);
+  });
+});
+
+test("late worker requests recover expired claims before scheduled maintenance", async (t) => {
+  for (const action of ["heartbeat", "register", "MCP register", "complete", "fail"]) await t.test(action, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 23) });
+    const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+    t.after(() => app.close());
+    const headers = { "x-agent-id": "worker" };
+    const registration = { host_id: "host", kind: "probe", capabilities: ["network.probe"] };
+    const request = (route, body) => jsonRequest(app, "POST", route, body, headers);
+    await request("/v1/agents/register", { id: "worker", ...registration });
+    for (const [id, maxAttempts] of [["retry", 2], ["exhausted", 1]]) {
+      app.store.createJob({ id, kind: "network.probe", requestedBy: "operator", maxAttempts });
+    }
+    const old = (await request("/v1/jobs/retry/claim", { agent_id: "worker", claim_token_version: 1 })).value.job;
+    await request("/v1/jobs/exhausted/claim", { agent_id: "worker", claim_token_version: 1 });
+    const frames = [];
+    const stream = Object.assign(new EventEmitter(), requestFor("GET", "/v1/events?agent_id=worker&compact=1", undefined, headers));
+    app.server.emit("request", stream, Object.assign(new EventEmitter(), {
+      writeHead(status) { assert.equal(status, 200); },
+      write(frame) { frames.push(frame); return true; },
+      end() { this.emit("close"); }
+    }));
+
+    t.mock.timers.tick(45_001);
+    if (action === "register") assert.equal((await request("/v1/agents/register", { id: "worker", ...registration })).response.status, 200);
+    else if (action === "heartbeat") assert.equal((await request("/v1/agents/worker/heartbeat")).response.status, 200);
+    else if (action === "MCP register") {
+      const { value } = await request("/mcp", {
+        jsonrpc: "2.0", method: "tools/call", id: 1,
+        params: { name: "register_agent", arguments: { agent_id: "worker", ...registration } }
+      });
+      assert.ok(value.result);
+      assert.equal(value.result.isError, undefined);
+    } else {
+      const { response } = await request(`/v1/jobs/retry/${action}`, {
+        claim_token: old.claim_token, error: "late failure", result: { late: true }
+      });
+      assert.equal(response.status, 409);
+      await request("/v1/agents/worker/heartbeat");
+    }
+
+    const queued = app.store.getJob("retry");
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.claim_token, null);
+    assert.equal(queued.retry_agent, "worker");
+    assert.equal(app.store.getJob("exhausted").status, "failed");
+    assert.deepEqual(frames.slice(1).map((frame) => JSON.parse(frame.split("\ndata: ")[1]).status).sort(), ["failed", "queued"]);
+
+    const { value: next } = await request("/v1/jobs/retry/claim", { agent_id: "worker", claim_token_version: 1 });
+    assert.equal(next.job.attempts, 2);
+    assert.notEqual(next.job.claim_token, old.claim_token);
+    const stale = await request("/v1/jobs/retry/complete", { claim_token: old.claim_token, result: { late: true } });
+    assert.equal(stale.response.status, 409);
+    const accepted = await request("/v1/jobs/retry/complete", { claim_token: next.job.claim_token, result: { ok: true } });
+    assert.equal(accepted.response.status, 200);
+    t.mock.timers.tick(45_001);
+    const receipt = await request("/v1/jobs/retry/complete", { claim_token: next.job.claim_token, result: { duplicate: true } });
+    assert.deepEqual(receipt.value, accepted.value);
   });
 });
 
@@ -795,6 +860,68 @@ test("HTTP results require the current claim token while legacy claims still wor
     assert.equal(completed.response.status, 200);
     assert.equal(completed.value.job.status, "completed");
   }
+});
+
+test("HTTP claims use the worker registration current at write time", async (t) => {
+  const cases = [
+    { name: "expires before a first claim", delay: 45_001, error: "agent is offline or lacks the required capability" },
+    { name: "expires before a claim retry", delay: 45_001, retry: true, error: "agent is offline or lacks the required capability" },
+    { name: "loses its capability", update: { capabilities: [] }, error: "agent is offline or lacks the required capability" },
+    { name: "changes worker kind", update: { kind: "claude" }, error: "workflow tasks require a codex agent" },
+    { name: "reaches exactly the stale boundary", delay: 45_000 }
+  ];
+  for (const { name, delay, retry, update, error } of cases) await t.test(name, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 23) });
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-claim-admission-"));
+    const dbPath = path.join(root, "relay.db");
+    const app = createServer({ dbPath, token: "", previousToken: "" });
+    const other = new Store(dbPath);
+    t.after(async () => { other.close(); app.close(); await rm(root, { recursive: true, force: true }); });
+    const registration = { id: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"] };
+    app.store.registerAgent(registration);
+    const job = app.store.createJob({
+      kind: "agent.task", requestedBy: "operator", targetAgent: "worker", requiredCapability: "agent.task",
+      payload: { prompt: "review", workflow: "review" }
+    });
+    if (retry) app.store.claimJob(job.id, "worker");
+
+    let reachedWrite = false;
+    const beforeWrite = () => {
+      if (reachedWrite) return;
+      reachedWrite = true;
+      if (delay) t.mock.timers.tick(delay);
+      if (update) other.registerAgent({ ...registration, ...update });
+    };
+    // Change the snapshot as the claim reaches SQLite's writer, with or without a transaction.
+    const exec = app.store.db.exec.bind(app.store.db);
+    const prepare = app.store.db.prepare.bind(app.store.db);
+    t.mock.method(app.store.db, "exec", (sql) => {
+      if (sql === "BEGIN IMMEDIATE") beforeWrite();
+      return exec(sql);
+    });
+    t.mock.method(app.store.db, "prepare", (sql) => {
+      const statement = prepare(sql);
+      if (!sql.includes("SET status = 'running'")) return statement;
+      return { run(...args) { beforeWrite(); return statement.run(...args); } };
+    });
+
+    const { response, value } = await jsonRequest(app, "POST", `/v1/jobs/${job.id}/claim`, {
+      agent_id: "worker", claim_token_version: 1
+    }, { "x-agent-id": "worker" });
+    assert.equal(reachedWrite, true);
+    if (error) {
+      assert.equal(response.status, 403);
+      assert.equal(value.error, error);
+      const current = other.getJob(job.id);
+      assert.equal(current.status, "queued");
+      assert.equal(current.attempts, retry ? 1 : 0);
+      assert.equal(current.claim_token, null);
+    } else {
+      assert.equal(response.status, 200);
+      assert.equal(value.job.attempts, 1);
+      assert.ok(value.job.claim_token);
+    }
+  });
 });
 
 test("job requests reject malformed options and workflow permission bypasses", async (t) => {

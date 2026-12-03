@@ -121,9 +121,11 @@ Workers send their identity in the `X-Agent-Id` header. The server checks that h
 
 Current workers claim jobs with `claim_token_version: 1` and include the returned `claim_token` when completing or failing the job. An expired attempt cannot change a newer attempt. Legacy claims remain supported for staged upgrades, but workers need the current claim protocol for this protection.
 
-Jobs require a capability. The HTTP API uses `kind` as the capability by default, or accepts an explicit `capability` field. Host-based dispatch selects only online agents that advertise that capability.
+Jobs require a capability. The HTTP API uses `kind` as the capability by default, or accepts an explicit `capability` field. Host-based dispatch selects only online agents that advertise that capability. The coordinator checks liveness, capability, and worker kind when it writes a claim.
 
 Jobs retry up to three times by default. Set `max_attempts` from 1 to 10 when creating a job. A job returns to `queued` after a failed attempt or when its worker goes offline, and becomes `failed` after the final attempt, which gives callers a dead-letter state to inspect.
+
+If a worker returns after the 45-second stale threshold, the relay recovers its running jobs before renewing the registration. A late result cannot finish an expired attempt while the coordinator's scheduled recovery is delayed.
 
 When an older job has no target, the relay keeps the retry in the last claimant's pending work. Another eligible worker can still claim it by ID.
 
@@ -271,7 +273,7 @@ Before using a remote worker, choose the server bind address, private URL, port,
 
 The server can also run a daily SQLite backup and a minute-by-minute monitor. Render `backup.plist.template` and `monitor.plist.template` with the same `AGENT_RELAY_ROOT`, `AGENT_RELAY_DATA`, and `AGENT_RELAY_LOG_DIR` values. Set `AGENT_RELAY_BACKUP_RETENTION` to the number of daily copies to keep. The monitor checks `/healthz`, `/readyz`, and the expected online worker capability, then records its last result in `data/monitor-state.json`.
 
-The rendered monitor follows `AGENT_RELAY_HOST` and `AGENT_RELAY_PORT` unless `AGENT_RELAY_MONITOR_URL` is set. A wildcard bind uses the matching IPv4 or IPv6 loopback address. The monitor checks all three endpoints concurrently with a ten-second request timeout and requires successful health and readiness payloads. Concurrent checks each append a log entry. The monitor updates its state file atomically with the result of the most recently started check that has finished. It records the check order as `check_sequence` and uses a private SQLite file beside the state file, named `.monitor-state.json.lock.sqlite` by default.
+The rendered monitor follows `AGENT_RELAY_HOST` and `AGENT_RELAY_PORT` unless `AGENT_RELAY_MONITOR_URL` is set. A wildcard bind uses the matching IPv4 or IPv6 loopback address. The monitor checks all three endpoints concurrently with a ten-second request timeout and requires successful health and readiness payloads. Concurrent checks each append a log entry. The monitor updates its state file atomically with the result of the most recently started check that has finished. It records the check order as `check_sequence` and uses a private SQLite file beside the state file, named `.monitor-state.json.lock.sqlite` by default. Each check verifies that the state directory and lock file still match its reservation before publishing.
 
 A SQLite lock prevents overlapping backups and releases automatically if the backup process exits or crashes.
 

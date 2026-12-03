@@ -7,7 +7,6 @@ import { createMcpHandler } from "./mcp.js";
 import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
 import { sendJson, stringifyRelayJson } from "./http.js";
-import { requiredAgentKindForJob } from "./routing.js";
 
 const MAX_EVENT_QUEUE_BYTES = 2_097_152;
 const SQLITE_BUSY = 5;
@@ -20,7 +19,7 @@ export function createServer({
 } = {}) {
   const authenticate = createAuthenticator(token, previousToken);
   fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true, mode: 0o700 });
-  const store = new Store(dbPath);
+  const store = new Store(dbPath, { onRecoveredJob: publishJobEvent });
   const subscribers = new Map();
   const refreshStaleWork = (options) => {
     for (const job of store.refreshStaleJobs(options)) publishJobEvent(job);
@@ -170,23 +169,8 @@ export function createServer({
         const body = await readJsonBody(request);
         if (body.agent_id !== actor) return sendJson(response, 403, { error: "agent identity does not match agent_id" });
         const id = decodeURIComponent(jobClaim[1]);
-        const existing = store.getJob(id);
-        if (!existing) return sendJson(response, 404, { error: "job not found" });
-        if (!store.agentSupports(actor, existing.required_capability)) {
-          return sendJson(response, 403, { error: "agent is offline or lacks the required capability" });
-        }
-        if (existing.target_agent && existing.target_agent !== actor) {
-          return sendJson(response, 403, { error: "agent is not the job target" });
-        }
-        if (body.claim_token_version !== undefined && body.claim_token_version !== 1) {
-          return sendJson(response, 400, { error: "unsupported claim_token_version" });
-        }
-        const requiredKind = requiredAgentKindForJob(existing.kind, existing.payload);
-        if (requiredKind && store.getAgent(actor)?.kind !== requiredKind) {
-          return sendJson(response, 403, { error: `workflow tasks require a ${requiredKind} agent` });
-        }
-        const job = store.claimJob(id, actor, { withToken: body.claim_token_version === 1 });
-        return job ? sendJson(response, 200, { job }) : sendJson(response, 409, { error: "job is not available" });
+        const { status, ...receipt } = store.claimJobForAgent(id, actor, { claimTokenVersion: body.claim_token_version });
+        return sendJson(response, status, receipt);
       }
       const jobResult = url.pathname.match(/^\/v1\/jobs\/([^/]+)\/(complete|fail|cancel)$/);
       if (jobResult && request.method === "POST") {
@@ -257,9 +241,10 @@ export function createServer({
 
   return { server, store, close };
 
-  function publishJobEvent(job) {
+  function publishJobEvent(job, previousClaimant) {
     const event = job.status === "queued" ? "job.created" : `job.${job.status}`;
-    for (const agentId of new Set([job.target_agent, job.requested_by, job.claimed_by, job.retry_agent].filter(Boolean))) {
+    const recipients = [job.target_agent, job.requested_by, job.claimed_by, job.retry_agent, previousClaimant];
+    for (const agentId of new Set(recipients.filter(Boolean))) {
       publish(agentId, event, job);
     }
   }

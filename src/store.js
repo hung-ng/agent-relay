@@ -32,7 +32,8 @@ const AGENT_COLUMNS = `id, host_id, kind, ${AGENT_CAPABILITIES},
 const DATABASE_BUSY_TIMEOUT_MS = 5_000;
 const WAL_STARTUP_RETRY_MS = 20;
 const now = () => new Date().toISOString();
-const staleAgentCutoff = (maxAgeMs = 45_000) => new Date(Date.now() - maxAgeMs).toISOString();
+const AGENT_STALE_AGE_MS = 45_000;
+const staleAgentCutoff = (maxAgeMs = AGENT_STALE_AGE_MS, at = Date.now()) => new Date(at - maxAgeMs).toISOString();
 
 function readableTextSql(column) {
   // Detect raw NULs in SQLite before the driver can truncate the text it returns.
@@ -89,7 +90,8 @@ function openStoreDatabase(filename) {
 }
 
 export class Store {
-  constructor(filename = "./data/agent-relay.db") {
+  constructor(filename = "./data/agent-relay.db", { onRecoveredJob } = {}) {
+    this.onRecoveredJob = onRecoveredJob;
     this.db = openStoreDatabase(filename);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS agents (
@@ -230,32 +232,55 @@ export class Store {
   registerAgent({ id, hostId, kind = "unknown", capabilities = [], metadata = {} }) {
     validateAgentId(id);
     validateIdentifier(hostId, "host_id");
-    const timestamp = now();
     const normalizedKind = typeof kind === "string" && kind.trim() ? kind : "unknown";
     validateIdentifier(normalizedKind, "kind");
     const normalizedCapabilities = normalizeCapabilities(capabilities);
     const normalizedMetadata = normalizeMetadata(metadata);
-    this.db.prepare(`
-      INSERT INTO agents (id, host_id, kind, capabilities, metadata, status, last_seen, created_at)
-      VALUES (?, ?, ?, ?, ?, 'online', ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        host_id = excluded.host_id,
-        kind = excluded.kind,
-        capabilities = excluded.capabilities,
-        metadata = excluded.metadata,
-        status = 'online',
-        last_seen = excluded.last_seen
-    `).run(id, hostId, normalizedKind, JSON.stringify(normalizedCapabilities), JSON.stringify(normalizedMetadata), timestamp, timestamp);
-    return this.getAgent(id);
+    return this.#withAgentJobRecovery(id, (timestamp) => {
+      this.db.prepare(`
+        INSERT INTO agents (id, host_id, kind, capabilities, metadata, status, last_seen, created_at)
+        VALUES (?, ?, ?, ?, ?, 'online', ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          host_id = excluded.host_id,
+          kind = excluded.kind,
+          capabilities = excluded.capabilities,
+          metadata = excluded.metadata,
+          status = 'online',
+          last_seen = excluded.last_seen
+      `).run(id, hostId, normalizedKind, JSON.stringify(normalizedCapabilities), JSON.stringify(normalizedMetadata), timestamp, timestamp);
+      return this.getAgent(id);
+    });
   }
 
   heartbeat(id) {
     validateAgentId(id);
-    const timestamp = now();
-    const result = this.db.prepare(
-      "UPDATE agents SET status = 'online', last_seen = ? WHERE id = ?"
-    ).run(timestamp, id);
-    return result.changes > 0 ? this.getAgent(id) : null;
+    return this.#withAgentJobRecovery(id, (timestamp) => {
+      const result = this.db.prepare(
+        "UPDATE agents SET status = 'online', last_seen = ? WHERE id = ?"
+      ).run(timestamp, id);
+      return result.changes > 0 ? this.getAgent(id) : null;
+    });
+  }
+
+  #withAgentJobRecovery(id, write) {
+    // Sample liveness after taking the write lock, before a renewal can hide an expired registration.
+    this.db.exec("BEGIN IMMEDIATE");
+    let recovered = [];
+    let result;
+    try {
+      const time = Date.now();
+      const timestamp = new Date(time).toISOString();
+      const current = this.db.prepare("SELECT status, last_seen FROM agents WHERE id = ?").get(id);
+      const expired = current && effectiveAgentStatus(current, staleAgentCutoff(AGENT_STALE_AGE_MS, time)) === "offline";
+      if (expired) recovered = this.#requeueJobs(timestamp, id);
+      result = write(timestamp, expired);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    for (const job of recovered) this.onRecoveredJob?.(job, id);
+    return result;
   }
 
   getAgent(id) {
@@ -306,6 +331,12 @@ export class Store {
   }
 
   requeueStaleJobs() {
+    return this.#requeueJobs(now());
+  }
+
+  #requeueJobs(timestamp, agentId) {
+    const owner = agentId === undefined ? "IN (SELECT id FROM agents WHERE status = 'offline')" : "= ?";
+    const parameters = agentId === undefined ? [timestamp] : [timestamp, agentId];
     const rows = this.db.prepare(`
       UPDATE jobs
       SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
@@ -313,11 +344,11 @@ export class Store {
           completed_at = CASE WHEN attempts >= max_attempts THEN ? ELSE NULL END,
           retry_agent = CASE WHEN attempts < max_attempts AND ${HAS_UNTARGETED_CLAIMANT} THEN claimed_by END,
           started_at = NULL, claimed_by = NULL, claim_token = NULL
-      WHERE status = 'running' AND COALESCE(claimed_by, target_agent) IN (SELECT id FROM agents WHERE status = 'offline')
+      WHERE status = 'running' AND COALESCE(claimed_by, target_agent) ${owner}
       RETURNING *, CAST(created_at AS TEXT) AS recovery_order,
         (${ADDRESSABLE_JOB_ID} AND ${readableTextSql("payload")}
           AND (result IS NULL OR ${readableTextSql("result")})) AS publishable
-    `).all(now()).filter((row) => row.publishable);
+    `).all(...parameters).filter((row) => row.publishable);
     const jobs = [];
     rows.sort((left, right) => left.recovery_order.localeCompare(right.recovery_order));
     for (const row of rows) {
@@ -521,7 +552,35 @@ export class Store {
   claimJob(id, agentId, { withToken = true } = {}) {
     validateRecordId(id, "job id");
     validateAgentId(agentId);
-    const timestamp = now();
+    return this.#claimJob(id, agentId, withToken, now());
+  }
+
+  claimJobForAgent(id, agentId, { claimTokenVersion } = {}) {
+    validateRecordId(id, "job id");
+    validateAgentId(agentId);
+    return this.#withAgentJobRecovery(agentId, (timestamp, expired) => {
+      const existing = this.getJob(id);
+      if (!existing) return { status: 404, error: "job not found" };
+      const agent = this.getAgent(agentId);
+      if (expired || agent?.status !== "online" || !supportsCapability(agent.capabilities, existing.required_capability)) {
+        return { status: 403, error: "agent is offline or lacks the required capability" };
+      }
+      if (existing.target_agent && existing.target_agent !== agentId) {
+        return { status: 403, error: "agent is not the job target" };
+      }
+      if (claimTokenVersion !== undefined && claimTokenVersion !== 1) {
+        return { status: 400, error: "unsupported claim_token_version" };
+      }
+      const requiredKind = requiredAgentKindForJob(existing.kind, existing.payload);
+      if (requiredKind && agent.kind !== requiredKind) {
+        return { status: 403, error: `workflow tasks require a ${requiredKind} agent` };
+      }
+      const job = this.#claimJob(id, agentId, claimTokenVersion === 1, timestamp);
+      return job ? { status: 200, job } : { status: 409, error: "job is not available" };
+    });
+  }
+
+  #claimJob(id, agentId, withToken, timestamp) {
     const result = this.db.prepare(`
       UPDATE jobs
       SET status = 'running', claimed_by = ?, started_at = ?, attempts = attempts + 1, claim_token = ?
@@ -555,10 +614,20 @@ export class Store {
     const existing = this.getJob(id);
     if (!existing || (agentId && existing.claimed_by !== agentId)) return null;
     if (agentId && existing.claim_token !== claimToken) return null;
-    const timestamp = now();
+    if (existing.status !== "running") return existing;
+    if (!agentId) return this.#recordJobOutcome(existing, status, values, now());
+    return this.#withAgentJobRecovery(agentId, (timestamp, expired) => {
+      // Another writer may already have saved this attempt's result before the registration expired.
+      return expired ? this.#confirmJobOutcome(existing, false) : this.#recordJobOutcome(existing, status, values, timestamp);
+    });
+  }
+
+  #recordJobOutcome(existing, status, values, timestamp) {
+    const { id } = existing;
     const claim = [id, existing.claim_token, existing.claimed_by, existing.attempts];
+    let outcome;
     if (status === "completed") {
-      this.db.prepare(`
+      outcome = this.db.prepare(`
         UPDATE jobs SET status = 'completed', result = ?, error = NULL, completed_at = ?
         WHERE id = ? AND status = 'running' AND claim_token IS ? AND claimed_by IS ? AND attempts = ?
       `).run(JSON.stringify(values.result ?? {}), timestamp, ...claim);
@@ -566,12 +635,12 @@ export class Store {
       const terminal = values.retryable === false || existing.attempts >= existing.max_attempts;
       const error = String(values.error ?? "job failed");
       if (terminal) {
-        this.db.prepare(`
+        outcome = this.db.prepare(`
           UPDATE jobs SET status = 'failed', error = ?, completed_at = ?
           WHERE id = ? AND status = 'running' AND claim_token IS ? AND claimed_by IS ? AND attempts = ?
         `).run(error, timestamp, ...claim);
       } else {
-        this.db.prepare(`
+        outcome = this.db.prepare(`
           UPDATE jobs
           SET status = 'queued', error = ?, completed_at = NULL, started_at = NULL, claimed_by = NULL, claim_token = NULL,
               retry_agent = CASE WHEN ${HAS_UNTARGETED_CLAIMANT} THEN claimed_by END
@@ -579,9 +648,13 @@ export class Store {
         `).run(error, ...claim);
       }
     }
-    const current = this.getJob(id);
-    if (current?.attempts !== existing.attempts) return null;
-    if (current?.status === "running" && current.claim_token !== existing.claim_token) return null;
+    return this.#confirmJobOutcome(existing, outcome.changes > 0);
+  }
+
+  #confirmJobOutcome(existing, written) {
+    const current = this.getJob(existing.id);
+    if (!current || current.attempts !== existing.attempts || current.status === "running") return null;
+    if (!written && (current.claimed_by !== existing.claimed_by || current.claim_token !== existing.claim_token)) return null;
     return current;
   }
 

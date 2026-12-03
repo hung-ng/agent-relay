@@ -2,7 +2,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, realpath, rename, stat } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { jsonExceedsDepth } from "../src/body.js";
@@ -73,7 +73,7 @@ export async function runMonitor({
 
   const writes = await Promise.allSettled([
     appendLog(logFile, event),
-    check.error ? Promise.reject(check.error) : publishState(stateFile, event)
+    check.error ? Promise.reject(check.error) : publishState(stateFile, event, check.location)
   ]);
   for (const write of writes) {
     if (write.status === "rejected") errors.push(write.reason);
@@ -93,29 +93,34 @@ async function readTokenFile(filename) {
 }
 
 async function reserveCheck(stateFile) {
-  return withStateTransaction(stateFile, async (database) => {
+  return withStateTransaction(stateFile, async (database, { statePath, location }) => {
     database.exec(`
       CREATE TABLE IF NOT EXISTS monitor_checks (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         sequence INTEGER NOT NULL
       )
     `);
-    const published = await readStateSequence(stateFile);
+    const published = await readStateSequence(statePath);
     const { sequence } = database.prepare(`
       INSERT INTO monitor_checks (id, sequence) VALUES (1, :published + 1)
       ON CONFLICT (id) DO UPDATE SET sequence = max(sequence, :published) + 1
       RETURNING sequence
     `).get({ published });
-    return { sequence, checkedAt: new Date().toISOString() };
+    return { sequence, checkedAt: new Date().toISOString(), location };
   });
 }
 
-async function publishState(stateFile, event) {
-  await withStateTransaction(stateFile, async () => {
-    if ((await readStateSequence(stateFile)) >= event.check_sequence) return;
+async function publishState(stateFile, event, location) {
+  await withStateTransaction(stateFile, async (_database, { statePath, checkLocation }) => {
+    if ((await readStateSequence(statePath)) >= event.check_sequence) return;
     const state = stringifyRelayJson(event, jsonExceedsDepth(event) ? undefined : 2);
-    await writePrivateFile(stateFile, `${state}\n`);
-  });
+    await writePrivateFile(statePath, `${state}\n`, {
+      async install(temporary, destination) {
+        await checkLocation();
+        await rename(temporary, destination);
+      }
+    });
+  }, location);
 }
 
 async function readStateSequence(stateFile) {
@@ -129,11 +134,31 @@ async function readStateSequence(stateFile) {
   }
 }
 
-async function withStateTransaction(stateFile, operation) {
-  const directory = path.dirname(stateFile);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
+async function withStateTransaction(stateFile, operation, expected) {
+  const configuredDirectory = path.dirname(stateFile);
+  if (expected) await assertStateIdentity(stat, configuredDirectory, expected.directory, "directory");
+  else await mkdir(configuredDirectory, { recursive: true, mode: 0o700 });
+  const directory = await realpath(configuredDirectory);
+  const statePath = path.join(directory, path.basename(stateFile));
   const filename = path.join(directory, `.${path.basename(stateFile)}.lock.sqlite`);
-  preparePrivateLockFile(filename, "monitor state lock");
+  const directoryIdentity = expected?.directory ?? await stat(directory, { bigint: true });
+  const checkDirectory = async () => {
+    await assertStateIdentity(stat, directory, directoryIdentity, "directory");
+    if (configuredDirectory !== directory) await assertStateIdentity(stat, configuredDirectory, directoryIdentity, "directory");
+  };
+  await checkDirectory();
+  if (!expected) preparePrivateLockFile(filename, "monitor state lock");
+  const lockIdentity = expected?.lock ?? await lstat(filename, { bigint: true });
+  const location = { directory: directoryIdentity, lock: lockIdentity };
+  const checkLocation = async () => {
+    await checkDirectory();
+    return assertStateIdentity(lstat, filename, location.lock, "lock");
+  };
+  const lock = await checkLocation();
+  if ((lock.mode & 0o777n) !== 0o600n) {
+    await chmod(filename, 0o600);
+    await checkLocation();
+  }
   const database = new DatabaseSync(sqliteFilename(filename));
   try {
     database.exec("PRAGMA busy_timeout = 0");
@@ -150,10 +175,24 @@ async function withStateTransaction(stateFile, operation) {
         await delay(Math.min(remaining, STATE_LOCK_RETRY_MS));
       }
     }
-    const result = await operation(database);
+    await checkLocation();
+    const result = await operation(database, { statePath, checkLocation, location });
+    await checkLocation();
     database.exec("COMMIT");
     return result;
   } finally { database.close(); }
+}
+
+async function assertStateIdentity(readStat, filename, expected, kind) {
+  const current = await readStat(filename, { bigint: true }).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  if (!current || current.dev !== expected.dev || current.ino !== expected.ino ||
+      (kind === "lock" && (!current.isFile() || current.nlink !== 1n))) {
+    throw new Error(`monitor state ${kind} was replaced`);
+  }
+  return current;
 }
 
 async function appendLog(logFile, event) {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { access, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, link, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "../src/server.js";
@@ -1244,6 +1244,96 @@ await assert.rejects(runMonitor({
   assert.equal((await stat(path.join(root, ".monitor-state.json.lock.sqlite"))).mode & 0o777, 0o600);
   const events = (await readFile(logFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(events.map(({ check_sequence, status }) => [check_sequence, status]), [[2, "ok"], [1, "error"]]);
+});
+
+test("monitor preserves the current result when an earlier check used a replaced state location", { timeout: 5000 }, async (t) => {
+  for (const pathReplaced of ["directory", "lock"]) await t.test(pathReplaced, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-replaced-state-"));
+    const finish = Promise.withResolvers();
+    let oldOutcome;
+    t.after(async () => { finish.resolve(); await oldOutcome; await rm(root, { recursive: true, force: true }); });
+    const directory = path.join(root, "state");
+    const logFile = path.join(root, "monitor.log");
+    const stateFile = path.join(directory, "monitor-state.json");
+    const options = healthyMonitorOptions(logFile, stateFile);
+    await runMonitor(options);
+    await runMonitor(options);
+
+    const checking = Promise.withResolvers();
+    const older = runMonitor({
+      ...options,
+      fetchImpl: async (url) => {
+        checking.resolve();
+        await finish.promise;
+        if (new URL(url).pathname === "/v1/agents") return Response.json({ agents: [] });
+        return options.fetchImpl(url);
+      }
+    });
+    oldOutcome = older.then(() => null, (error) => error);
+    await checking.promise;
+    if (pathReplaced === "directory") {
+      await rename(directory, path.join(root, "previous-state"));
+    } else {
+      // Restore the state and its sequence lock within the same directory.
+      await rename(stateFile, path.join(root, "previous-state.json"));
+      const lockFile = path.join(directory, ".monitor-state.json.lock.sqlite");
+      await rename(lockFile, path.join(root, "previous-lock.sqlite"));
+    }
+    await runMonitor(options);
+    const current = await readFile(stateFile, "utf8");
+    assert.equal(JSON.parse(current).check_sequence, 1);
+
+    finish.resolve();
+    const error = await oldOutcome;
+    assert.equal(await readFile(stateFile, "utf8"), current);
+    assert.match(error?.message ?? "", new RegExp(`monitor state ${pathReplaced} was replaced`));
+    const events = (await readFile(logFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(events.slice(-2).map(({ check_sequence, status }) => [check_sequence, status]), [[1, "ok"], [3, "error"]]);
+  });
+});
+
+test("monitor checks the state lock again before installing the report", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-state-install-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateFile = path.join(root, "monitor-state.json");
+  const lockFile = path.join(root, ".monitor-state.json.lock.sqlite");
+  const logFile = path.join(root, "monitor.log");
+  const options = healthyMonitorOptions(logFile, stateFile);
+  await runMonitor(options);
+  const previous = await readFile(stateFile, "utf8");
+
+  const handle = await open(stateFile, "r");
+  const prototype = Object.getPrototypeOf(handle);
+  await handle.close();
+  const sync = prototype.sync;
+  t.mock.method(prototype, "sync", async function () {
+    await sync.call(this);
+    await rename(lockFile, path.join(root, "previous-lock.sqlite"));
+    await writeFile(lockFile, "", { flag: "wx", mode: 0o600 });
+  }, { times: 1 });
+
+  await assert.rejects(runMonitor(options), /monitor state lock was replaced/);
+  assert.equal(await readFile(stateFile, "utf8"), previous);
+  assert.equal(await readFile(lockFile, "utf8"), "");
+  assert.ok((await readdir(root)).every((filename) => !filename.endsWith(".tmp")));
+});
+
+test("monitor restores private permissions on the reserved state lock", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-lock-mode-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateFile = path.join(root, "monitor-state.json");
+  const lockFile = path.join(root, ".monitor-state.json.lock.sqlite");
+  const options = healthyMonitorOptions(path.join(root, "monitor.log"), stateFile);
+  await runMonitor({
+    ...options,
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname === "/healthz") await chmod(lockFile, 0o644);
+      return options.fetchImpl(url);
+    }
+  });
+
+  assert.equal((await stat(lockFile)).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(await readFile(stateFile, "utf8")).status, "ok");
 });
 
 test("monitors using relative and absolute file: state directories share a sequence", { skip: process.platform === "win32" }, async (t) => {
