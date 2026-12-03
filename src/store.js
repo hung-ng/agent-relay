@@ -115,7 +115,11 @@ export class Store {
   }
 
   checkReady() {
-    this.db.prepare("SELECT 1").get();
+    this.db.prepare(`
+      SELECT EXISTS (SELECT id FROM agents),
+             EXISTS (SELECT id FROM messages),
+             EXISTS (SELECT id FROM jobs)
+    `).get();
     return true;
   }
 

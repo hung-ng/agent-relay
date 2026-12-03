@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { renameSync, truncateSync } from "node:fs";
+import fs from "node:fs/promises";
 import { access, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "../src/server.js";
@@ -172,6 +174,33 @@ test("a replaced source path cannot cause retention to unlink the original sourc
   assert.deepEqual(await readFile(original), before);
   assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".db")).sort(),
     [path.basename(original), path.basename(initial.path)].sort());
+});
+
+test("retention preserves a source restored from an older backup during publish", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-restored-backup-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  new Store(dbPath).close();
+  const previous = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+  const rename = fs.rename;
+  const publish = t.mock.method(fs, "rename", async (source, destination) => {
+    await rename(source, destination);
+    if (source.endsWith(".db.partial")) {
+      await rename(dbPath, `${dbPath}.old`);
+      await symlink(previous.path, dbPath);
+    }
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(backupDatabase({
+      dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+    }), /source database was replaced during backup/);
+  } finally {
+    publish.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal((await stat(dbPath)).ino, (await stat(previous.path)).ino);
 });
 
 test("recovers a backup lock left by a dead process", async () => {

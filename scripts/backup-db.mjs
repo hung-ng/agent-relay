@@ -37,7 +37,7 @@ export async function backupDatabase({
       return null;
     });
     if (destination && sameFile(destination, sourceIdentity)) throw new Error("backup destination must differ from the source database");
-    await cleanPartialBackups(backupDir, sourceIdentity);
+    await cleanPartialBackups(backupDir, dbPath, sourceIdentity);
     await writeFile(partialPath, "", { flag: "wx", mode: 0o600 });
     ownsPartial = true;
     source.exec(`VACUUM INTO '${escapeSqlString(partialPath)}'`);
@@ -50,7 +50,7 @@ export async function backupDatabase({
     await readSourceIdentity(dbPath, sourceIdentity);
     await rename(partialPath, backupPath);
 
-    const removed = await pruneBackups(backupDir, keep, path.basename(backupPath), sourceIdentity);
+    const removed = await pruneBackups(backupDir, keep, path.basename(backupPath), dbPath, sourceIdentity);
     return { path: backupPath, integrity, removed, retained: keep };
   } finally {
     try {
@@ -93,13 +93,15 @@ function sameFile(left, right) {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
-async function cleanPartialBackups(backupDir, sourceIdentity) {
+async function cleanPartialBackups(backupDir, dbPath, sourceIdentity) {
   for (const entry of await readdir(backupDir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith(PARTIAL_SUFFIX)) continue;
     if (!BACKUP_FILENAME.test(entry.name.slice(0, -PARTIAL_SUFFIX.length))) continue;
     const filename = path.join(backupDir, entry.name);
     const candidate = await stat(filename, { bigint: true });
-    if (!sameFile(candidate, sourceIdentity)) await unlink(filename);
+    if (sameFile(candidate, sourceIdentity)) continue;
+    await readSourceIdentity(dbPath, sourceIdentity);
+    await unlink(filename);
   }
 }
 
@@ -121,7 +123,8 @@ function verifyIntegrity(filename, sourceHasSchema) {
   }
 }
 
-async function pruneBackups(backupDir, retention, currentBackup, sourceIdentity) {
+async function pruneBackups(backupDir, retention, currentBackup, dbPath, sourceIdentity) {
+  await readSourceIdentity(dbPath, sourceIdentity);
   const names = [];
   for (const entry of await readdir(backupDir, { withFileTypes: true })) {
     if (!entry.isFile() || !BACKUP_FILENAME.test(entry.name) || entry.name === currentBackup) continue;
@@ -133,6 +136,7 @@ async function pruneBackups(backupDir, retention, currentBackup, sourceIdentity)
   const removed = [];
   for (const name of names.slice(0, retention)) await chmod(path.join(backupDir, name), 0o600);
   for (const name of names.slice(retention)) {
+    await readSourceIdentity(dbPath, sourceIdentity);
     await unlink(path.join(backupDir, name));
     removed.push(name);
   }
