@@ -218,6 +218,41 @@ test("worker reconnect and heartbeat honor bounded retry delays from registratio
   }
 });
 
+test("event reconnect honors Retry-After and releases the failed response before waiting", async (t) => {
+  for (const [status, retryAfter, delayMs] of [[429, 3, 3000], [503, 600, 300_000], [403, 3, 1000]]) {
+    await t.test(`HTTP ${status} with Retry-After ${retryAfter}`, async (t) => {
+      const start = Date.UTC(2026, 9, 23);
+      enableRegistrationTimers(t, start);
+      const app = createServer({ dbPath: ":memory:", token: "" });
+      const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", logger: { error() {} } });
+      t.after(async () => { await worker.stop(); app.close(); });
+      const requests = mockTransport(t, app);
+      const relayFetch = globalThis.fetch;
+      const connections = [];
+      let failedBodyCancelled = false;
+      t.mock.method(globalThis, "fetch", (url, options) => {
+        if (new URL(url).pathname === "/v1/events") {
+          connections.push(performance.now());
+          if (connections.length === 1) {
+            const body = new ReadableStream({ cancel() { failedBodyCancelled = true; } });
+            return new Response(body, { status, headers: { "Retry-After": String(retryAfter) } });
+          }
+        }
+        return relayFetch(url, options);
+      });
+
+      await worker.start();
+      await nextTurn();
+      await advanceTime(t, delayMs - 1);
+      assert.deepEqual(connections, [0]);
+      assert.equal(failedBodyCancelled, true);
+      assert.equal(requests.filter(({ path }) => path.endsWith("/heartbeat")).length, Math.floor((delayMs - 1) / 15_000));
+      await advanceTime(t, 1);
+      assert.deepEqual(connections, [0, delayMs]);
+    });
+  }
+});
+
 test("heartbeat registration delays carry over when the event stream disconnects", async (t) => {
   const start = Date.UTC(2026, 9, 23);
   enableRegistrationTimers(t, start);

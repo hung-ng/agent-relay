@@ -26,7 +26,7 @@ For a coordinated credential change, the coordinator can temporarily accept the 
 
 Workers register an agent, keep a heartbeat, listen for jobs, and execute supported work locally.
 
-A worker retries temporary registration failures at startup with increasing delays. A server can extend the delay up to five minutes with `Retry-After`. Permanent registration errors stop startup and report the error.
+A worker retries temporary registration failures at startup with increasing delays. A server can extend a registration or event reconnect delay up to five minutes with `Retry-After`. Permanent registration errors stop startup and report the error.
 
 ```bash
 # Probe worker on the MacBook

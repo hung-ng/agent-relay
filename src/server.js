@@ -301,7 +301,9 @@ function compactEventData(event, data) {
 
 function writeEvent(response, chunk) {
   if (response.destroyed || response.writableEnded) return false;
-  if ((response.writableLength ?? 0) + Buffer.byteLength(chunk) > MAX_EVENT_QUEUE_BYTES) {
+  const queuedBytes = response.writableLength ?? 0;
+  // Let an empty queue accept a complete event, then cap additional writes while it drains.
+  if (queuedBytes > 0 && queuedBytes + Buffer.byteLength(chunk) > MAX_EVENT_QUEUE_BYTES) {
     response.destroy?.();
     return false;
   }

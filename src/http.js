@@ -171,7 +171,7 @@ function attachHttpFailure(error, failure) {
 
 const MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
 
-function retryAfterDelayMs(header) {
+export function retryAfterDelayMs(header) {
   const value = header?.trim();
   if (!value) return undefined;
   if (/^\d+$/.test(value)) return Number(value) * 1000;

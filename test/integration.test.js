@@ -225,15 +225,19 @@ test("HTTP workers retry, cancel a running task, and continue queued work serial
   assert.deepEqual(errors, []);
 });
 
-test("compact SSE delivers terminal events for jobs with large prompts and results", { timeout: 10_000 }, async (t) => {
-  const { serverUrl, request } = await startRelay(t, { worker: false });
+test("SSE delivers large terminal events and disconnects a backlogged subscriber", { timeout: 10_000 }, async (t) => {
+  const { app, serverUrl, request } = await startRelay(t, { worker: false });
   const actor = { "x-agent-id": "worker" };
+  let slowResponse;
+  app.server.prependListener("request", (incoming, outgoing) => {
+    if (incoming.headers["x-test-backpressure"] === "1") slowResponse = outgoing;
+  });
   await request("/v1/agents/register", { method: "POST", body: {
     id: "worker", host_id: "host", kind: "codex", capabilities: ["agent.task"]
   } });
-  const openEvents = async (query) => {
+  const openEvents = async (query, headers) => {
     const response = await fetch(`${serverUrl}/v1/events?agent_id=worker${query}`, {
-      headers: { authorization: "Bearer integration-token", ...actor }, signal: AbortSignal.timeout(5000)
+      headers: { authorization: "Bearer integration-token", ...actor, ...headers }, signal: AbortSignal.timeout(5000)
     });
     assert.equal(response.status, 200);
     const reader = response.body.getReader();
@@ -253,9 +257,11 @@ test("compact SSE delivers terminal events for jobs with large prompts and resul
   };
   const nextFullEvent = await openEvents("");
   const nextCompactEvent = await openEvents("&compact=1");
+  const nextSlowEvent = await openEvents("&compact=1", { "x-test-backpressure": "1" });
   const ready = { event: "ready", data: { agent_id: "worker" } };
   assert.deepEqual(await nextFullEvent(), ready);
   assert.deepEqual(await nextCompactEvent(), ready);
+  assert.deepEqual(await nextSlowEvent(), ready);
 
   const payload = { prompt: "" };
   const creation = { id: "large", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload };
@@ -263,22 +269,28 @@ test("compact SSE delivers terminal events for jobs with large prompts and resul
   const { job } = await request("/v1/jobs", { method: "POST", body: creation });
   assert.deepEqual(await nextFullEvent(), { event: "job.created", data: job });
   const compactCreation = await nextCompactEvent();
+  assert.deepEqual(await nextSlowEvent(), compactCreation);
   const { job: claimed } = await request("/v1/jobs/large/claim", {
     method: "POST", headers: actor, body: { agent_id: "worker", claim_token_version: 1 }
   });
   const result = { stdout: "" };
   const completion = { claim_token: claimed.claim_token, result };
   result.stdout = "r".repeat(MAX_JSON_BYTES - Buffer.byteLength(JSON.stringify(completion)));
+  // Simulate queued bytes without depending on the operating system's socket buffer size.
+  Object.defineProperty(slowResponse, "writableLength", { value: 2 * MAX_JSON_BYTES });
   const { job: completed } = await request("/v1/jobs/large/complete", { method: "POST", headers: actor, body: completion });
   assert.ok(Buffer.byteLength(JSON.stringify(completed)) > 2 * MAX_JSON_BYTES);
+  assert.deepEqual(await nextFullEvent(), { event: "job.completed", data: completed });
   assert.deepEqual(await nextCompactEvent(), {
     event: "job.completed", data: { id: "large", target_agent: "worker", status: "completed", attempts: 1 }
   });
+  await assert.rejects(nextSlowEvent(), /terminated|event stream closed/);
   assert.deepEqual(compactCreation, {
     event: "job.created", data: { id: "large", target_agent: "worker", status: "queued", attempts: 0 }
   });
 
-  await request("/v1/messages", { method: "POST", body: { id: "next", sender: "operator", recipient: "worker", body: "next" } });
+  const { message } = await request("/v1/messages", { method: "POST", body: { id: "next", sender: "operator", recipient: "worker", body: "next" } });
+  assert.deepEqual(await nextFullEvent(), { event: "message.created", data: message });
   assert.deepEqual(await nextCompactEvent(), { event: "message.created", data: { id: "next", recipient: "worker" } });
 });
 

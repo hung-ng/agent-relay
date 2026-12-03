@@ -874,6 +874,33 @@ globalThis.fetch = async url => new Response(url.endsWith('/v1/agents') ? agents
   }
 });
 
+test("smoke check prints deeply nested legacy agent metadata", () => {
+  const depth = 10_000;
+  const preload = `
+const metadata = '['.repeat(${depth}) + 'null' + ']'.repeat(${depth});
+const agents = '{"agents":[{"id":"probe@test","metadata":{"legacy":' + metadata + '}}]}';
+globalThis.fetch = async url => new Response(url.endsWith('/v1/agents') ? agents : '{"ok":true,"service":"agent-relay"}');
+`;
+  const script = fileURLToPath(new URL("../scripts/smoke.mjs", import.meta.url));
+  const child = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script], {
+    encoding: "utf8",
+    timeout: 5000,
+    env: { ...process.env, AGENT_RELAY_URL: "http://relay", AGENT_RELAY_TOKEN: "" }
+  });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const [health, readiness, agents, ...extraLines] = child.stdout.trimEnd().split("\n");
+  assert.equal(health, '/healthz: {"ok":true,"service":"agent-relay"}');
+  assert.equal(readiness, '/readyz: {"ok":true,"service":"agent-relay"}');
+  assert.deepEqual(extraLines, []);
+  assert.match(agents, /^\/v1\/agents: /);
+  const { agents: [agent] } = JSON.parse(agents.slice("/v1/agents: ".length));
+  assert.equal(agent.id, "probe@test");
+  let metadata = agent.metadata.legacy;
+  for (let level = 0; level < depth; level++) metadata = metadata[0];
+  assert.equal(metadata, null);
+});
+
 test("monitor rejects aliases and directories at its generated state lock path", async (t) => {
   for (const kind of ["symlink", "hard link", "directory"]) await t.test(kind, async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-lock-path-"));

@@ -3,7 +3,7 @@ import timers from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { isDeepStrictEqual } from "node:util";
 import { runProbe } from "./probes.js";
-import { isRetryableRelayError, normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "./http.js";
+import { isRetryableRelayError, normalizeRelayBaseUrl, requestJson, retryAfterDelayMs, stringifyRelayJson } from "./http.js";
 import { messageTypeExpectsReply, normalizeCapabilities } from "./routing.js";
 import { replyIdForMessage, validateAgentId } from "./identifiers.js";
 
@@ -16,7 +16,7 @@ const HEARTBEAT_TIMEOUT_MS = 10_000;
 const PROCESS_DRAIN_TIMEOUT_MS = 1_000;
 const FIRST_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
-const MAX_REGISTRATION_RETRY_AFTER_MS = 300_000;
+const MAX_WORKER_RETRY_AFTER_MS = 300_000;
 
 export class Worker {
   constructor({ serverUrl, agentId, hostId, kind = "probe", capabilities = ["network.probe"], token = "", command = null, cwd = process.cwd(), allowWrite = false, taskTimeoutMs = 600_000, logger = console }) {
@@ -117,7 +117,7 @@ export class Worker {
           });
         } catch (error) {
           if (isRetryableRelayError(error) && error.retryAfterMs > 0) {
-            this.registrationRetryAt = performance.now() + Math.min(error.retryAfterMs, MAX_REGISTRATION_RETRY_AFTER_MS);
+            this.registrationRetryAt = performance.now() + Math.min(error.retryAfterMs, MAX_WORKER_RETRY_AFTER_MS);
           }
           throw error;
         }
@@ -214,6 +214,7 @@ export class Worker {
       let response;
       let connectTimer;
       let connectController;
+      let eventRetryAt = 0;
       try {
         if (!registered) await this.register();
         registered = false;
@@ -225,7 +226,13 @@ export class Worker {
         });
         clearTimeout(connectTimer);
         connectTimer = null;
-        if (!response.ok || !response.body) throw new Error(`event stream failed: ${response.status}`);
+        if (!response.ok || !response.body) {
+          if (isRetryableRelayError({ status: response.status })) {
+            const delayMs = retryAfterDelayMs(response.headers?.get?.("Retry-After"));
+            if (delayMs > 0) eventRetryAt = performance.now() + Math.min(delayMs, MAX_WORKER_RETRY_AFTER_MS);
+          }
+          throw new Error(`event stream failed: ${response.status}`);
+        }
         this.reconnectDelayMs = FIRST_RECONNECT_DELAY_MS;
         this.replayPending().catch((error) => {
           if (!this.stopped) this.logger.error(`agent-relay pending replay failed: ${error.message}`);
@@ -233,20 +240,20 @@ export class Worker {
         await this.consumeEvents(response.body);
         if (!this.stopped) throw new Error("event stream closed");
       } catch (error) {
-        if (!this.stopped) {
-          this.logger.error(`agent-relay connection lost: ${error.message}`);
-          const waitMs = Math.max(this.reconnectDelayMs, this.registrationCooldownMs);
-          await timers.setTimeout(waitMs, null, { signal: this.abortController.signal }).catch(() => {});
-          this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
-        }
+        if (!this.stopped) this.logger.error(`agent-relay connection lost: ${error.message}`);
       } finally {
         if (connectTimer) clearTimeout(connectTimer);
+        connectController?.abort();
         try {
           await response?.body?.cancel?.();
         } catch {
           // The connection is already closed.
         }
       }
+      if (this.stopped) break;
+      const waitMs = Math.max(this.reconnectDelayMs, this.registrationCooldownMs, Math.ceil(eventRetryAt - performance.now()));
+      await timers.setTimeout(waitMs, null, { signal: this.abortController.signal }).catch(() => {});
+      this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
     }
   }
 
