@@ -201,7 +201,6 @@ test("MCP wait replays delivered messages until acknowledgement", async (t) => {
   };
   const create = async (id) => {
     const { message } = await post("/v1/messages", { id, sender: "operator", recipient: "worker", body: id });
-    t.mock.timers.tick(1);
     return message;
   };
   const call = async (name, args) => {
@@ -217,6 +216,7 @@ test("MCP wait replays delivered messages until acknowledgement", async (t) => {
   const { message: delivered } = await post("/v1/messages/delivered/deliver", {}, { "x-agent-id": "worker" });
   assert.equal(delivered.status, "delivered");
   const queued = await create("later-queued");
+  assert.equal(queued.created_at, delivered.created_at);
 
   assert.deepEqual(await wait(), delivered);
   assert.equal((await call("ack_message", { message_id: delivered.id })).status, "acknowledged");

@@ -214,7 +214,7 @@ The first worker supports `network.probe` and `agent.task`. Add another job type
 
 Agent tasks stop after ten minutes by default so a stalled subprocess cannot hold a durable job forever. Set `AGENT_RELAY_TASK_TIMEOUT_MS` or pass `--task-timeout-ms` to the worker to change the limit, up to 24 hours.
 
-On macOS and Linux, every CLI exit terminates remaining subprocesses in its process group. Captured output pipes close after at most one additional second, so descendants that start a separate process group cannot hold task completion or worker shutdown open by retaining those pipes.
+On macOS and Linux, each agent task has a supervisor that terminates its process group if the worker exits unexpectedly. It sends `SIGTERM` and escalates to `SIGKILL` after five seconds if needed. When the agent CLI exits, the supervisor terminates any remaining subprocesses in its group. Captured output pipes close after at most one additional second, so descendants that start a separate process group cannot hold task completion or worker shutdown open by retaining those pipes.
 
 Workers send prompts through stdin, so large prompts and text beginning with a CLI flag stay task input. Codex tasks use a read-only sandbox and `approval_policy="never"` unless they explicitly request authorized write execution. Claude print workers use `dontAsk` permission mode, which denies operations that require an interactive permission prompt.
 
@@ -272,6 +272,8 @@ The server can also run a daily SQLite backup and a minute-by-minute monitor. Re
 The rendered monitor follows `AGENT_RELAY_HOST` and `AGENT_RELAY_PORT` unless `AGENT_RELAY_MONITOR_URL` is set. A wildcard bind uses the matching IPv4 or IPv6 loopback address. The monitor checks all three endpoints concurrently with a ten-second request timeout and requires successful health and readiness payloads. Concurrent checks each append a log entry. The monitor updates its state file atomically with the result of the most recently started check that has finished. It records the check order as `check_sequence` and uses a private SQLite file beside the state file, named `.monitor-state.json.lock.sqlite` by default.
 
 A SQLite lock prevents overlapping backups and releases automatically if the backup process exits or crashes.
+
+The backup directory must support hard links. The script publishes the verified snapshot only when its final name is still available. If a file appears at that name during copying, the backup stops before retention runs and preserves the existing file.
 
 Backup recovery removes abandoned snapshot partials and their SQLite rollback journals under the SQLite lock. Retention always keeps the snapshot just verified, including when the system clock moves backward. Cleanup and retention preserve the source database through symlinks and hard links. A backup destination that points to the source is rejected. Only backup scripts using the SQLite lock participate in writer exclusion; older PID-file-only scripts do not coordinate with current writers.
 

@@ -40,15 +40,17 @@ async function backupWithPreload(options, hook) {
   }
 }
 
-async function pauseBackupBeforePublish(t, { dbPath, backupDir, stamp }) {
+async function pauseBackupAtPublication(t, { dbPath, backupDir, stamp, afterLink = false }) {
   const env = backupPreloadEnv(`
-const rename = fs.rename;
-fs.rename = async (source, destination) => {
+const link = fs.link;
+fs.link = async (source, destination) => {
   if (source.endsWith('.db.partial')) {
+    if (${afterLink}) await link(source, destination);
     writeSync(1, String(process.pid));
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    if (${afterLink}) return;
   }
-  return rename(source, destination);
+  return link(source, destination);
 };
 `);
   const child = spawn(process.execPath, ["--input-type=module", "-e", `
@@ -366,6 +368,98 @@ test("repeated backup timestamps use distinct snapshot names", async (t) => {
   assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".db")).sort(), expected);
 });
 
+test("backup preserves a snapshot that arrives during copying", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-collision-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  new Store(dbPath).close();
+  const previous = await backupDatabase({
+    dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z")
+  });
+  const previousContents = await readFile(previous.path);
+  const store = new Store(dbPath);
+  store.registerAgent({ id: "new-worker", hostId: "host" });
+  store.close();
+
+  const stamp = "2026-10-21T12:00:00.000Z";
+  const competing = path.join(backupDir, "agent-relay-20261021T120000000Z.db");
+  const options = { dbPath, backupDir, retention: 1, clock: () => new Date(stamp) };
+  await assert.rejects(backupWithPreload(options, `
+    const open = fs.open;
+    fs.open = async (filename, ...options) => {
+      const handle = await open(filename, ...options);
+      if (typeof filename === "string" && filename.endsWith(".db.partial")) {
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await sync();
+          await fs.copyFile(${JSON.stringify(previous.path)}, ${JSON.stringify(competing)});
+        };
+      }
+      return handle;
+    };
+  `), /backup destination already exists/);
+
+  assert.deepEqual(await readFile(previous.path), previousContents);
+  assert.deepEqual(await readFile(competing), previousContents);
+  assert.deepEqual((await readdir(backupDir)).sort(), [
+    ".backup-lock.sqlite", path.basename(previous.path), path.basename(competing)
+  ]);
+
+  const retry = await backupDatabase({ ...options, retention: 3 });
+  assert.equal(path.basename(retry.path), "agent-relay-20261021T120000001Z.db");
+  assert.deepEqual(await readFile(competing), previousContents);
+});
+
+test("backup skips retention if its published snapshot is replaced", async (t) => {
+  const cases = [
+    ["after linking", `
+      const link = fs.link;
+      fs.link = async (source, destination) => {
+        await link(source, destination);
+        if (source.endsWith(".db.partial")) await replaceSnapshot();
+      };
+    `],
+    ["during the retention scan", `
+      const readdir = fs.readdir;
+      fs.readdir = async (...args) => {
+        const entries = await readdir(...args);
+        if (entries.some((entry) => entry.name === publishedName)) await replaceSnapshot();
+        return entries;
+      };
+    `]
+  ];
+  for (const [name, hook] of cases) await t.test(name, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-publication-replaced-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const dbPath = path.join(root, "relay.db");
+    const backupDir = path.join(root, "backups");
+    new Store(dbPath).close();
+    const previous = await backupDatabase({
+      dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z")
+    });
+    const existing = await readFile(previous.path);
+    const store = new Store(dbPath);
+    store.registerAgent({ id: "new-worker", hostId: "host" });
+    store.close();
+    const publishedName = "agent-relay-20261021T120000000Z.db";
+    await assert.rejects(backupWithPreload({
+      dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+    }, `
+      const publishedName = ${JSON.stringify(publishedName)};
+      const replaceSnapshot = async () => {
+        const replacement = "replacement.db";
+        await fs.copyFile(${JSON.stringify(previous.path)}, replacement);
+        await fs.rename(replacement, publishedName);
+      };
+      ${hook}
+    `), /published snapshot was replaced during backup/);
+
+    assert.deepEqual(await readFile(previous.path), existing);
+    assert.deepEqual(await readFile(path.join(backupDir, publishedName)), existing);
+  });
+});
+
 test("an empty source file cannot displace the last backup", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-empty-backup-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -472,11 +566,11 @@ test("retention preserves a source restored from an older backup during publish"
   await assert.rejects(backupWithPreload({
     dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
   }, `
-  const rename = fs.rename;
-  fs.rename = async (source, destination) => {
-    await rename(source, destination);
+  const link = fs.link;
+  fs.link = async (source, destination) => {
+    await link(source, destination);
     if (source.endsWith(".db.partial")) {
-      await rename(${JSON.stringify(dbPath)}, ${JSON.stringify(`${dbPath}.old`)});
+      await fs.rename(${JSON.stringify(dbPath)}, ${JSON.stringify(`${dbPath}.old`)});
       await fs.symlink(${JSON.stringify(previous.path)}, ${JSON.stringify(dbPath)});
     }
   };
@@ -528,7 +622,7 @@ test("backup preserves both directories when its destination is retargeted durin
   assert.deepEqual((await readdir(originalDir)).sort(), [".backup-lock.sqlite", previousName]);
 });
 
-test("backup never publishes to a physical directory swapped during the final rename", async (t) => {
+test("backup never publishes to a physical directory swapped during publication", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-directory-swap-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const dbPath = path.join(root, "relay.db");
@@ -546,13 +640,13 @@ test("backup never publishes to a physical directory swapped during the final re
   await assert.rejects(backupWithPreload({
     dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
   }, `
-  const rename = fs.rename;
-  fs.rename = async (source, destination) => {
+  const link = fs.link;
+  fs.link = async (source, destination) => {
     if (source.endsWith(".db.partial")) {
-      await rename(${JSON.stringify(backupDir)}, ${JSON.stringify(movedDir)});
-      await rename(${JSON.stringify(replacementDir)}, ${JSON.stringify(backupDir)});
+      await fs.rename(${JSON.stringify(backupDir)}, ${JSON.stringify(movedDir)});
+      await fs.rename(${JSON.stringify(replacementDir)}, ${JSON.stringify(backupDir)});
     }
-    return rename(source, destination);
+    return link(source, destination);
   };
   `), /backup directory was replaced during backup/);
 
@@ -617,7 +711,7 @@ test("a backup cleans partial snapshots from repeated crashes and preserves unre
   await mkdir(path.join(backupDir, directory));
 
   for (const day of [20, 21]) {
-    const { kill, exited } = await pauseBackupBeforePublish(t, { dbPath, backupDir, stamp: `2026-10-${day}T12:00:00.000Z` });
+    const { kill, exited } = await pauseBackupAtPublication(t, { dbPath, backupDir, stamp: `2026-10-${day}T12:00:00.000Z` });
     const partialPath = path.join(backupDir, `agent-relay-202610${day}T120000000Z.db.partial`);
     assert.ok((await stat(partialPath)).size >= 262144);
     assert.equal((await stat(partialPath)).mode & 0o777, 0o600);
@@ -890,6 +984,29 @@ DatabaseSync.prototype.exec = function (sql) {
   assert.deepEqual((await readdir(backupDir)).filter((name) => /\.db(?:\.partial)?$/.test(name)), [path.basename(recovered.path)]);
 });
 
+test("backup recovery keeps a snapshot published before its partial was removed", { timeout: 5000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-linked-partial-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  new Store(dbPath).close();
+  const stamp = "2026-10-21T12:00:00.000Z";
+  const { kill, exited } = await pauseBackupAtPublication(t, { dbPath, backupDir, stamp, afterLink: true });
+  const published = path.join(backupDir, "agent-relay-20261021T120000000Z.db");
+  const partial = `${published}.partial`;
+  kill();
+  const [code] = await exited;
+  assert.notEqual(code, 0);
+  assert.equal((await stat(published)).ino, (await stat(partial)).ino);
+  const publishedContents = await readFile(published);
+
+  const recovered = await backupDatabase({ dbPath, backupDir, retention: 2, clock: () => new Date(stamp) });
+  assert.equal(path.basename(recovered.path), "agent-relay-20261021T120000001Z.db");
+  assert.deepEqual(await readFile(published), publishedContents);
+  await assert.rejects(stat(partial), { code: "ENOENT" });
+  assert.equal((await stat(published)).nlink, 1);
+});
+
 test("backup locks exclude concurrent processes and release after a crash", { timeout: 5000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-mutex-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -897,7 +1014,7 @@ test("backup locks exclude concurrent processes and release after a crash", { ti
   const backupDir = path.join(root, "backups");
   const store = new Store(dbPath);
   store.close();
-  const { kill, exited } = await pauseBackupBeforePublish(t, { dbPath, backupDir, stamp: "2026-10-21T12:00:00.000Z" });
+  const { kill, exited } = await pauseBackupAtPublication(t, { dbPath, backupDir, stamp: "2026-10-21T12:00:00.000Z" });
   const partialPath = path.join(backupDir, "agent-relay-20261021T120000000Z.db.partial");
   const partial = await readFile(partialPath);
   await rm(path.join(backupDir, ".backup.lock"), { force: true });

@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, unlink } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, unlink } from "node:fs/promises";
 import { preparePrivateLockFile, sqliteFilename } from "../src/files.js";
 
 const execFileAsync = promisify(execFile);
@@ -130,13 +130,29 @@ async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, staging
     await checkSourceForBackup(dbPath, sourceIdentity);
     await checkDestination();
     if (!await stillOwnsPartial(ownedPartial)) throw new Error("backup partial was replaced during backup");
-    await rename(partialPath, backupPath);
-    ownedPartial = null;
-    await checkDestination();
+    try {
+      // Publish the verified file only if the final name is still free.
+      await link(partialPath, backupPath);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      throw new Error(`backup destination already exists at ${backupPath}`, { cause: error });
+    }
+    const snapshotIdentity = ownedPartial.identity;
+    const checkPublished = async () => {
+      await checkDestination();
+      const published = await statIfExists(lstat, backupPath);
+      if (!published?.isFile() || !sameFile(published, snapshotIdentity)) {
+        throw new Error("published snapshot was replaced during backup");
+      }
+    };
+    await checkPublished();
     if (process.platform === "darwin" || process.platform === "linux") await syncPath(".", "r");
-
-    const removed = await pruneBackups(keep, backupPath, dbPath, sourceIdentity, checkDestination);
-    await checkDestination();
+    // Keep the partial linked until retention finishes so the verified inode cannot be reused.
+    const removed = await pruneBackups(keep, backupPath, dbPath, sourceIdentity, checkPublished);
+    if (!await stillOwnsPartial(ownedPartial)) throw new Error("backup partial was replaced during backup");
+    await unlink(partialPath);
+    ownedPartial = null;
+    await checkPublished();
     return { name: backupPath, integrity, removed, retained: keep };
   } finally {
     try {
@@ -310,7 +326,7 @@ function verifyIntegrity(filename, sourceHasSchema) {
   }
 }
 
-async function pruneBackups(retention, currentBackup, dbPath, sourceIdentity, checkDestination) {
+async function pruneBackups(retention, currentBackup, dbPath, sourceIdentity, checkPublished) {
   await readSourceIdentity(dbPath, sourceIdentity);
   const names = [];
   for (const entry of await readdir(".", { withFileTypes: true })) {
@@ -321,13 +337,13 @@ async function pruneBackups(retention, currentBackup, dbPath, sourceIdentity, ch
   names.sort().reverse();
   names.unshift(currentBackup);
   const removed = [];
-  for (const name of names.slice(0, retention)) {
-    await checkDestination();
+  for (const name of names.slice(1, retention)) {
+    await checkPublished();
     await chmod(name, 0o600);
   }
   for (const name of names.slice(retention)) {
     await readSourceIdentity(dbPath, sourceIdentity);
-    await checkDestination();
+    await checkPublished();
     await unlink(name);
     removed.push(name);
   }

@@ -1,14 +1,13 @@
-import { spawn } from "node:child_process";
 import timers from "node:timers/promises";
-import { StringDecoder } from "node:string_decoder";
 import { isDeepStrictEqual } from "node:util";
 import { runProbe } from "./probes.js";
 import { isRetryableRelayError, normalizeRelayBaseUrl, requestJson, retryAfterDelayMs, stringifyRelayJson } from "./http.js";
 import { messageTypeExpectsReply, normalizeCapabilities } from "./routing.js";
 import { replyIdForMessage, validateAgentId, validateIdentifier } from "./identifiers.js";
+import { runTaskProcess } from "./task-process.js";
 
-const MAX_PROCESS_OUTPUT = 128_000;
-const MAX_ENCODED_OUTPUT = 256_000;
+export { runProcess } from "./task-process.js";
+
 const EVENT_CONNECT_TIMEOUT_MS = 30_000;
 const EVENT_IDLE_TIMEOUT_MS = 45_000;
 const MAX_EVENT_BUFFER = 2_097_152;
@@ -16,7 +15,6 @@ const PENDING_BATCH_LIMIT = 200;
 const MAX_PENDING_WORK = PENDING_BATCH_LIMIT * 2;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const HEARTBEAT_TIMEOUT_MS = 10_000;
-const PROCESS_DRAIN_TIMEOUT_MS = 1_000;
 const FIRST_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const MAX_WORKER_RETRY_AFTER_MS = 300_000;
@@ -707,7 +705,7 @@ export class Worker {
     }
     const command = this.command ?? this.kind;
     const args = agentTaskArgs(this.kind, { ...payload, allow_write: this.allowWrite });
-    return runProcess(command, args, {
+    return runTaskProcess(command, args, {
       input: prompt,
       cwd: payload.cwd ?? this.cwd,
       timeoutMs: normalizeTaskTimeout(payload.task_timeout_ms ?? this.taskTimeoutMs),
@@ -778,129 +776,6 @@ function parseEvent(raw) {
   }
   if (data.length === 0) return null;
   return { event, data: JSON.parse(data.join("\n")) };
-}
-
-export function runProcess(command, args, { timeoutMs, signal, input, ...spawnOptions } = {}) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(new Error(`${command} was aborted`));
-    const grouped = process.platform !== "win32";
-    const child = spawn(command, args, { ...spawnOptions, detached: grouped, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
-    const stdoutDecoder = new StringDecoder("utf8");
-    const stderrDecoder = new StringDecoder("utf8");
-    const stdout = captureOutput();
-    const stderr = captureOutput();
-    let timedOut = false;
-    let stopping = false;
-    let inputError;
-    let killTimer;
-    let drainTimer;
-    const normalizedTimeoutMs = Number(timeoutMs);
-    const kill = (signal) => {
-      if (!child.pid) return;
-      try {
-        if (grouped) process.kill(-child.pid, signal);
-        else child.kill(signal);
-      } catch (error) {
-        if (error.code !== "ESRCH") child.kill(signal);
-      }
-    };
-    const stopChild = () => {
-      if (stopping) return;
-      stopping = true;
-      kill("SIGTERM");
-      killTimer = setTimeout(() => kill("SIGKILL"), 5_000);
-    };
-    const timeout = Number.isFinite(normalizedTimeoutMs) && normalizedTimeoutMs > 0
-      ? setTimeout(() => {
-        timedOut = true;
-        stopChild();
-      }, normalizedTimeoutMs)
-      : null;
-    if (signal) {
-      if (signal.aborted) stopChild();
-      else signal.addEventListener("abort", stopChild, { once: true });
-    }
-    const cleanup = () => {
-      if (timeout) clearTimeout(timeout);
-      if (killTimer) clearTimeout(killTimer);
-      if (drainTimer) clearTimeout(drainTimer);
-      signal?.removeEventListener("abort", stopChild);
-    };
-    child.stdout.on("data", (chunk) => stdout.append(stdoutDecoder.write(chunk)));
-    child.stderr.on("data", (chunk) => stderr.append(stderrDecoder.write(chunk)));
-    child.on("error", (error) => {
-      cleanup();
-      reject(error);
-    });
-    child.once("exit", () => {
-      clearTimeout(timeout);
-      kill("SIGKILL");
-      // Detached descendants can retain pipes after leaving this process group.
-      drainTimer = setTimeout(() => {
-        if (!child.stdout.readableEnded) stdout.truncated = true;
-        if (!child.stderr.readableEnded) stderr.truncated = true;
-        child.stdout.destroy();
-        child.stderr.destroy();
-        child.stdin?.destroy();
-      }, PROCESS_DRAIN_TIMEOUT_MS);
-    });
-    child.on("close", (code, signal) => {
-      if (stopping) kill("SIGKILL");
-      cleanup();
-      stdout.append(stdoutDecoder.end());
-      stderr.append(stderrDecoder.end());
-      if (timedOut) {
-        reject(new Error(`${command} timed out after ${normalizedTimeoutMs}ms`));
-      } else if (inputError) {
-        reject(inputError);
-      } else if (stopping) {
-        reject(new Error(`${command} was aborted`));
-      } else if (code === 0) {
-        resolve({ command, args, code, signal, stdout: stdout.text, stderr: stderr.text, stdout_truncated: stdout.truncated, stderr_truncated: stderr.truncated });
-      } else {
-        reject(new Error(`${command} exited with code ${code ?? "unknown"}${signal ? ` (${signal})` : ""}: ${stderr.text || stdout.text}`));
-      }
-    });
-    if (input !== undefined) {
-      child.stdin.on("error", (error) => {
-        if (error.code !== "EPIPE") {
-          inputError = error;
-          stopChild();
-        }
-      });
-      child.stdin.end(input);
-    }
-  });
-}
-
-function captureOutput() {
-  return {
-    text: "", encodedBytes: 0, truncated: false,
-    append(chunk) {
-      if (!chunk) return;
-      if (this.truncated) return;
-      let end = safeTextEnd(chunk, Math.min(chunk.length, MAX_PROCESS_OUTPUT - this.text.length));
-      const available = MAX_ENCODED_OUTPUT - this.encodedBytes;
-      const encodedSize = (length) => Buffer.byteLength(JSON.stringify(chunk.slice(0, safeTextEnd(chunk, length)))) - 2;
-      if (encodedSize(end) > available) {
-        let low = 0, high = end;
-        while (low < high) {
-          const middle = Math.ceil((low + high) / 2);
-          if (encodedSize(middle) <= available) low = middle;
-          else high = middle - 1;
-        }
-        end = safeTextEnd(chunk, low);
-      }
-      this.encodedBytes += encodedSize(end);
-      this.text += chunk.slice(0, end);
-      if (end < chunk.length) this.truncated = true;
-    }
-  };
-}
-
-function safeTextEnd(text, end) {
-  if (end > 0 && end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]) && /[\uDC00-\uDFFF]/.test(text[end])) return end - 1;
-  return end;
 }
 
 function normalizeTaskTimeout(value) {

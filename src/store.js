@@ -356,16 +356,17 @@ export class Store {
   getPendingMessages(recipient, limit = 50) {
     validateAgentId(recipient, "recipient");
     const pendingQueries = ["queued", "delivered"].map((status) => `
-      SELECT * FROM messages
+      SELECT *, rowid AS pending_rowid FROM messages
       WHERE recipient = :recipient AND status = '${status}' AND ${ADDRESSABLE_MESSAGE_ID}
         AND ${readableJsonSql("payload")}
     `);
-    const rows = this.db.prepare(`
+    const pending = this.db.prepare(`
       ${pendingQueries.join("UNION ALL")}
-      ORDER BY created_at ASC
+      ORDER BY created_at ASC, pending_rowid ASC
       LIMIT :limit
-    `).all({ recipient, limit: normalizeLimit(limit) });
-    return rows.map((row) => this.#message(row));
+    `);
+    pending.setReadBigInts(true);
+    return pending.all({ recipient, limit: normalizeLimit(limit) }).map((row) => this.#message(row));
   }
 
   getPendingWork(agentId, limit = 50, {

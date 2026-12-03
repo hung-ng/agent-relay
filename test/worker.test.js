@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
+import { runTaskProcess } from "../src/task-process.js";
 import { Worker, agentTaskArgs, runProcess } from "../src/worker.js";
 
 test("concurrent worker starts share one registration and event stream", async (t) => {
@@ -95,14 +98,14 @@ console.log(JSON.stringify({ args: process.argv.slice(2), bytes: Buffer.byteLeng
 
 test("worker subprocesses are terminated when they exceed their timeout", async () => {
   await assert.rejects(
-    runProcess(process.execPath, ["-e", "setTimeout(() => {}, 1000)"], { timeoutMs: 20 }),
+    runTaskProcess(process.execPath, ["-e", "setTimeout(() => {}, 1000)"], { timeoutMs: 20 }),
     /timed out after 20ms/
   );
 });
 
 test("worker subprocesses stop when the worker is aborted", async () => {
   const controller = new AbortController();
-  const running = runProcess(process.execPath, ["-e", "setTimeout(() => {}, 1000)"], { signal: controller.signal });
+  const running = runTaskProcess(process.execPath, ["-e", "setTimeout(() => {}, 1000)"], { signal: controller.signal });
   setTimeout(() => controller.abort(), 20);
   await assert.rejects(running, /was aborted/);
 });
@@ -531,11 +534,70 @@ setInterval(() => {}, 1000);`, descendantPath, marker], { signal: controller.sig
   assert.equal(await readFile(marker, "utf8"), "terminated");
 });
 
+test("a task and its subprocesses stop after the worker is killed", { skip: process.platform === "win32", timeout: 8000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-orphaned-task-"));
+  const marker = path.join(root, "state");
+  const command = path.join(root, "agent.mjs");
+  const descendant = `
+const { writeFileSync } = require("node:fs");
+process.on("exit", () => writeFileSync("descendant-stopped", "terminated"));
+process.on("SIGTERM", () => process.exit(0));
+writeFileSync("state", String(process.ppid));
+setInterval(() => {}, 1000);`;
+  await writeFile(command, `#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+writeFileSync("task-pid", String(process.pid));
+process.on("exit", () => writeFileSync("task-stopped", "terminated"));
+process.on("SIGTERM", () => {
+  setInterval(() => { if (existsSync("descendant-stopped")) process.exit(0); }, 10);
+});
+spawn(process.execPath, ["--eval", ${JSON.stringify(descendant)}], { stdio: "ignore" });
+setInterval(() => {}, 1000);`, { mode: 0o700 });
+  const worker = spawn(process.execPath, ["--input-type=module", "--eval", `
+    import { Worker } from ${JSON.stringify(new URL("../src/worker.js", import.meta.url).href)};
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", command: process.argv[1], cwd: process.argv[2]
+    });
+    await worker.runAgentTask({ prompt: "work" });
+  `, command, root], { stdio: "ignore" });
+  const exited = once(worker, "exit");
+  let taskPid;
+  let stopped;
+  t.after(async () => {
+    if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+    await exited.catch(() => {});
+    const pid = await readFile(path.join(root, "task-pid"), "utf8").then(Number).catch(() => null);
+    if (pid && !stopped?.every(Boolean)) {
+      try { process.kill(-pid, "SIGKILL"); } catch { /* The process group already exited. */ }
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    taskPid = await readFile(marker, "utf8").then(Number).catch(() => null);
+    if (taskPid) break;
+    await delay(10);
+  }
+  assert.ok(taskPid, "task and descendant did not start");
+  worker.kill("SIGKILL");
+  assert.deepEqual(await exited, [null, "SIGKILL"]);
+
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    stopped = await Promise.all(["task-stopped", "descendant-stopped"].map((name) => (
+      readFile(path.join(root, name), "utf8").catch(() => null)
+    )));
+    if (stopped.every(Boolean)) break;
+    await delay(10);
+  }
+  assert.deepEqual(stopped, ["terminated", "terminated"]);
+});
+
 test("a process aborted before starting never executes", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-preabort-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const marker = path.join(root, "started");
-  await assert.rejects(runProcess(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], 'started')", marker], {
+  await assert.rejects(runTaskProcess(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], 'started')", marker], {
     signal: AbortSignal.abort()
   }), /was aborted/);
   await assert.rejects(readFile(marker), { code: "ENOENT" });
