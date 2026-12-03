@@ -90,6 +90,9 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
   }
   switch (check.type) {
     case "dns": {
+      if (typeof check.name !== "string" || !check.name.trim() || isIpLiteral(check.name)) {
+        throw new Error("dns probe name must be a hostname");
+      }
       const addresses = await timeoutPromise(dns.lookup(check.name, { all: true }), timeoutMs, null, signal);
       return detailBytes > 0 ? { type: "dns", name: check.name, addresses } : null;
     }
@@ -98,9 +101,12 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
       return detailBytes > 0 ? { type: "tcp", host: check.host, port: check.port } : null;
     }
     case "http": {
+      const url = new URL(check.url);
+      if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("http probe URL must use HTTP or HTTPS");
       const controller = new AbortController();
+      const deadline = performance.now() + timeoutMs;
       const response = await timeoutPromise(
-        fetch(check.url, { redirect: "manual", signal: controller.signal }),
+        fetch(url, { redirect: "manual", signal: controller.signal }),
         timeoutMs,
         () => controller.abort(),
         signal
@@ -109,7 +115,9 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
         return detailBytes > 0 ? httpDetail(check, response, detailBytes) : null;
       } finally {
         try {
-          await timeoutPromise(Promise.resolve(response.body?.cancel?.()), timeoutMs, () => controller.abort(), signal);
+          const cleanup = Promise.resolve(response.body?.cancel?.());
+          const remaining = Math.max(0, Math.ceil(deadline - performance.now()));
+          await timeoutPromise(cleanup, remaining, () => controller.abort(), signal);
         } catch {
           signal?.throwIfAborted();
           // The response may already be closed, or its cancellation may have timed out.
@@ -122,6 +130,16 @@ async function runCheck(check, timeoutMs, signal, detailBytes) {
     }
     default:
       throw new Error(`unsupported probe type: ${check.type}`);
+  }
+}
+
+function isIpLiteral(name) {
+  if (net.isIP(name)) return true;
+  try {
+    // URL parsing canonicalizes shorthand and integer forms of IPv4.
+    return net.isIPv4(new URL(`http://${name}`).hostname);
+  } catch {
+    return false;
   }
 }
 
@@ -211,46 +229,29 @@ function jsonStringBytes(value, limit) {
 }
 
 function connectTcp(host, port, timeoutMs, signal) {
-  return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ host, port: Number(port) });
-    let settled = false;
-    const finish = (error) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      socket.destroy();
-      if (error) reject(error);
-      else resolve();
-    };
-    const onAbort = () => finish(signal.reason);
-    socket.once("connect", () => finish());
-    socket.once("error", finish);
-    socket.setTimeout(timeoutMs, () => finish(new Error(`timed out after ${timeoutMs}ms`)));
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
-  });
+  const socket = net.createConnection({ host, port: Number(port) });
+  return waitForConnection(socket, "connect", timeoutMs, signal);
 }
 
 function connectTls(host, port, servername = host, timeoutMs, signal) {
-  return new Promise((resolve, reject) => {
-    const socket = tls.connect({ host, port: Number(port), servername, rejectUnauthorized: false });
-    let settled = false;
-    const finish = (error) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      const details = error ? null : { protocol: socket.getProtocol(), authorized: socket.authorized };
-      socket.destroy();
-      if (error) reject(error);
-      else resolve(details);
-    };
-    const onAbort = () => finish(signal.reason);
-    socket.once("secureConnect", () => finish());
-    socket.once("error", finish);
-    socket.setTimeout(timeoutMs, () => finish(new Error(`timed out after ${timeoutMs}ms`)));
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
+  const socket = tls.connect({ host, port: Number(port), servername, rejectUnauthorized: false });
+  return waitForConnection(socket, "secureConnect", timeoutMs, signal, () => ({
+    protocol: socket.getProtocol(), authorized: socket.authorized
+  }));
+}
+
+async function waitForConnection(socket, event, timeoutMs, signal, readDetails) {
+  const connected = new Promise((resolve, reject) => {
+    socket.once(event, resolve);
+    socket.once("error", reject);
+    socket.once("close", () => reject(new Error("connection closed before the probe connected")));
   });
+  try {
+    await timeoutPromise(connected, timeoutMs, null, signal);
+    return readDetails?.();
+  } finally {
+    socket.destroy();
+  }
 }
 
 function normalizeTimeout(value) {

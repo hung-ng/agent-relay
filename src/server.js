@@ -2,10 +2,11 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { Store } from "./store.js";
+import { isSqliteLockError, Store } from "./store.js";
 import { createMcpHandler } from "./mcp.js";
 import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
+import { sendJson, stringifyRelayJson } from "./http.js";
 
 const MAX_EVENT_QUEUE_BYTES = 2_097_152;
 
@@ -16,20 +17,21 @@ export function createServer({
 } = {}) {
   const authenticate = createAuthenticator(token, previousToken);
   fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true, mode: 0o700 });
-  const store = new Store(dbPath);
+  const store = new Store(dbPath, { onRecoveredJob: publishJobEvent });
   const subscribers = new Map();
-  const refreshStaleWork = () => {
-    store.markStale();
-    for (const job of store.requeueStaleJobs()) publishJobEvent(job);
-  };
-  const staleTimer = setInterval(refreshStaleWork, 15000);
   let closed = false;
 
   const publish = (agentId, event, data) => {
-    const listeners = subscribers.get(agentId) ?? new Set();
-    for (const response of listeners) {
+    const listeners = subscribers.get(agentId);
+    if (!listeners) return;
+    let fullFrame;
+    let compactFrame;
+    for (const [response, compact] of listeners) {
       try {
-        if (!writeEvent(response, `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)) {
+        const frame = compact
+          ? (compactFrame ??= eventFrame(event, compactEventData(event, data)))
+          : (fullFrame ??= eventFrame(event, data));
+        if (!writeEvent(response, frame)) {
           listeners.delete(response);
         }
       } catch {
@@ -51,7 +53,7 @@ export function createServer({
         return sendJson(response, 200, { ok: true, service: "agent-relay" });
       }
       if (url.pathname === "/readyz" && request.method === "GET") {
-        store.checkReady();
+        store.withLockWait(false, () => store.checkReady());
         return sendJson(response, 200, { ok: true, service: "agent-relay" });
       }
       if (url.pathname === "/mcp") {
@@ -63,10 +65,12 @@ export function createServer({
         const actor = agentIdentity(request);
         if (!actor) return sendJson(response, 401, { error: "x-agent-id is required" });
         if (actor !== agentId) return sendJson(response, 403, { error: "agent identity does not match agent_id" });
-        return openEvents(agentId, request, response);
+        const compact = url.searchParams.get("compact") === "1";
+        return openEvents(agentId, request, response, { compact });
       }
       if (url.pathname === "/v1/agents" && request.method === "GET") {
-        return sendJson(response, 200, { agents: store.listAgents() });
+        const agents = store.withLockWait(false, () => store.listAgents());
+        return sendJson(response, 200, { agents });
       }
       if (url.pathname === "/v1/agents/register" && request.method === "POST") {
         const body = await readJsonBody(request);
@@ -102,14 +106,16 @@ export function createServer({
           type: body.type,
           conversationId: body.conversation_id,
           payload: body.payload ?? { body: body.body }
+        }, {
+          onCreated: (message) => publish(message.recipient, "message.created", message)
         });
-        publish(message.recipient, "message.created", message);
         return sendJson(response, 201, { message });
       }
       if (url.pathname === "/v1/messages" && request.method === "GET") {
         const recipient = url.searchParams.get("agent_id");
         if (!recipient) return sendJson(response, 400, { error: "agent_id is required" });
-        return sendJson(response, 200, { messages: store.getMessages(recipient, url.searchParams.get("limit")) });
+        const messages = store.withLockWait(false, () => store.getMessages(recipient, url.searchParams.get("limit")));
+        return sendJson(response, 200, { messages });
       }
       if (url.pathname === "/v1/pending" && request.method === "GET") {
         const agentId = url.searchParams.get("agent_id");
@@ -117,7 +123,18 @@ export function createServer({
         const actor = agentIdentity(request);
         if (!actor) return sendJson(response, 401, { error: "x-agent-id is required" });
         if (actor !== agentId) return sendJson(response, 403, { error: "agent identity does not match agent_id" });
-        return sendJson(response, 200, store.getPendingWork(agentId, url.searchParams.get("limit")));
+        const limit = url.searchParams.get("limit");
+        const idsOnly = url.searchParams.get("ids_only") === "1";
+        const includeJobState = url.searchParams.get("include_job_state") === "1";
+        const replyableOnly = url.searchParams.get("replyable_only") === "1";
+        const supportedJobsOnly = url.searchParams.get("supported_jobs_only") === "1";
+        const pagination = url.searchParams.get("paged") === "1" ? {
+          messagesAfter: url.searchParams.get("messages_after"), jobsAfter: url.searchParams.get("jobs_after")
+        } : null;
+        const pending = store.withLockWait(false, () => store.getPendingWork(agentId, limit, {
+          idsOnly, includeJobState, replyableOnly, supportedJobsOnly, pagination
+        }));
+        return sendJson(response, 200, pending);
       }
       const messageAction = url.pathname.match(/^\/v1\/messages\/([^/]+)\/(ack|deliver)$/);
       if (messageAction && request.method === "POST") {
@@ -126,10 +143,13 @@ export function createServer({
         const id = decodeURIComponent(messageAction[1]);
         const message = messageAction[2] === "ack"
           ? store.acknowledgeMessageBy(id, actor)
-          : store.markMessageDeliveredBy(id, actor);
-        return message
-          ? sendJson(response, 200, { message })
-          : sendJson(response, 403, { error: "agent is not the message recipient" });
+          : store.markMessageDeliveredBy(id, actor, { replyableOnly: url.searchParams.get("replyable_only") === "1" });
+        if (!message) return sendJson(response, 403, { error: "agent is not the message recipient" });
+        const delivery = { message };
+        if (messageAction[2] === "deliver" && url.searchParams.get("include_reply_status") === "1") {
+          delivery.reply_stored = message.status === "delivered" && store.hasStoredReply(message);
+        }
+        return sendJson(response, 200, delivery);
       }
       if (url.pathname === "/v1/jobs" && request.method === "POST") {
         const body = await readJsonBody(request);
@@ -138,7 +158,7 @@ export function createServer({
       }
       const jobRoute = url.pathname.match(/^\/v1\/jobs\/([^/]+)$/);
       if (jobRoute && request.method === "GET") {
-        const job = store.getJob(decodeURIComponent(jobRoute[1]));
+        const job = store.getJob(decodeURIComponent(jobRoute[1]), { waitForLock: false });
         return job ? sendJson(response, 200, { job }) : sendJson(response, 404, { error: "job not found" });
       }
       const jobClaim = url.pathname.match(/^\/v1\/jobs\/([^/]+)\/claim$/);
@@ -148,19 +168,8 @@ export function createServer({
         const body = await readJsonBody(request);
         if (body.agent_id !== actor) return sendJson(response, 403, { error: "agent identity does not match agent_id" });
         const id = decodeURIComponent(jobClaim[1]);
-        const existing = store.getJob(id);
-        if (!existing) return sendJson(response, 404, { error: "job not found" });
-        if (!store.agentSupports(actor, existing.required_capability)) {
-          return sendJson(response, 403, { error: "agent is offline or lacks the required capability" });
-        }
-        if (existing.target_agent && existing.target_agent !== actor) {
-          return sendJson(response, 403, { error: "agent is not the job target" });
-        }
-        if (body.claim_token_version !== undefined && body.claim_token_version !== 1) {
-          return sendJson(response, 400, { error: "unsupported claim_token_version" });
-        }
-        const job = store.claimJob(id, actor, { withToken: body.claim_token_version === 1 });
-        return job ? sendJson(response, 200, { job }) : sendJson(response, 409, { error: "job is not available" });
+        const { status, ...receipt } = store.claimJobForAgent(id, actor, { claimTokenVersion: body.claim_token_version });
+        return sendJson(response, status, receipt);
       }
       const jobResult = url.pathname.match(/^\/v1\/jobs\/([^/]+)\/(complete|fail|cancel)$/);
       if (jobResult && request.method === "POST") {
@@ -180,29 +189,47 @@ export function createServer({
         if (action !== "cancel" && actor !== existing.target_agent && actor !== existing.claimed_by) {
           return sendJson(response, 403, { error: "agent is not authorized for this job" });
         }
+        const onTransition = publishJobEvent;
         const job = action === "complete"
-          ? store.completeJobBy(id, body.result, actor, body.claim_token)
+          ? store.completeJobBy(id, body.result, actor, body.claim_token, { onTransition })
           : action === "fail"
-            ? store.failJobBy(id, body.error, actor, body.claim_token, { retryable: body.retryable })
-            : store.cancelJob(id);
+            ? store.failJobBy(id, body.error, actor, body.claim_token, { retryable: body.retryable, onTransition })
+            : store.cancelJob(id, { onTransition });
         if (!job) return sendJson(response, 409, { error: "job claim is no longer current" });
-        publishJobEvent(job);
         return sendJson(response, 200, { job });
       }
       return sendJson(response, 404, { error: "not found" });
     } catch (error) {
+      if (isSqliteLockError(error)) {
+        return sendJson(response, 503, { error: "database is busy" }, { "retry-after": "1" });
+      }
       const status = error instanceof URIError ? 400
         : Number.isInteger(error.status) && error.status >= 400 && error.status < 500 ? error.status : 500;
       if (status === 500) console.error(error);
-      return sendJson(response, status, { error: status === 500 ? "internal server error" : error.message });
+      const headers = error.closeConnection ? { connection: "close" } : {};
+      return sendJson(response, status, { error: status === 500 ? "internal server error" : error.message }, headers);
     }
   });
+
+  try {
+    store.refreshStaleJobs();
+  } catch (error) {
+    store.close();
+    throw error;
+  }
+  const staleTimer = setInterval(() => {
+    try {
+      store.refreshStaleJobs({ waitForLock: false, notify: true });
+    } catch (error) {
+      if (!isSqliteLockError(error)) throw error;
+    }
+  }, 15000);
 
   const close = () => {
     if (closed) return;
     closed = true;
     for (const listeners of subscribers.values()) {
-      for (const response of listeners) {
+      for (const response of listeners.keys()) {
         try { response.end(); } catch { /* The peer already closed the stream. */ }
       }
     }
@@ -211,15 +238,17 @@ export function createServer({
     if (server.listening) server.close();
   };
 
-  refreshStaleWork();
   return { server, store, close };
 
-  function publishJobEvent(job) {
+  function publishJobEvent(job, previousClaimant) {
     const event = job.status === "queued" ? "job.created" : `job.${job.status}`;
-    for (const agentId of new Set([job.target_agent, job.requested_by].filter(Boolean))) publish(agentId, event, job);
+    const recipients = [job.target_agent, job.requested_by, job.claimed_by, job.retry_agent, previousClaimant];
+    for (const agentId of new Set(recipients.filter(Boolean))) {
+      publish(agentId, event, job);
+    }
   }
 
-  function openEvents(agentId, request, response) {
+  function openEvents(agentId, request, response, { compact }) {
     if (!agentId) return sendJson(response, 400, { error: "agent_id is required" });
     response.writeHead(200, {
       "content-type": "text/event-stream",
@@ -227,9 +256,9 @@ export function createServer({
       "x-accel-buffering": "no",
       connection: "keep-alive",
     });
-    if (!writeEvent(response, `event: ready\ndata: ${JSON.stringify({ agent_id: agentId })}\n\n`)) return;
-    if (!subscribers.has(agentId)) subscribers.set(agentId, new Set());
-    subscribers.get(agentId).add(response);
+    if (!writeEvent(response, eventFrame("ready", { agent_id: agentId }))) return;
+    if (!subscribers.has(agentId)) subscribers.set(agentId, new Map());
+    subscribers.get(agentId).set(response, compact);
     let keepAlive;
     const cleanup = () => {
       clearInterval(keepAlive);
@@ -248,9 +277,22 @@ export function createServer({
   }
 }
 
+function eventFrame(event, data) {
+  return `event: ${event}\ndata: ${stringifyRelayJson(data)}\n\n`;
+}
+
+function compactEventData(event, data) {
+  const { id, recipient, target_agent, status, attempts, retry_agent } = data;
+  if (event === "message.created") return { id, recipient };
+  if (event.startsWith("job.")) return { id, target_agent, status, attempts, retry_agent };
+  return data;
+}
+
 function writeEvent(response, chunk) {
   if (response.destroyed || response.writableEnded) return false;
-  if ((response.writableLength ?? 0) + Buffer.byteLength(chunk) > MAX_EVENT_QUEUE_BYTES) {
+  const queuedBytes = response.writableLength ?? 0;
+  // Let an empty queue accept a complete event, then cap additional writes while it drains.
+  if (queuedBytes > 0 && queuedBytes + Buffer.byteLength(chunk) > MAX_EVENT_QUEUE_BYTES) {
     response.destroy?.();
     return false;
   }
@@ -288,16 +330,4 @@ function isNonEmptyString(value) {
 
 function isOptionalId(value) {
   return value === undefined || value === null || isNonEmptyString(value);
-}
-
-function sendJson(response, status, payload, extraHeaders = {}) {
-  if (response.writableEnded || response.destroyed) return;
-  const headers = { "content-type": "application/json; charset=utf-8", ...extraHeaders };
-  if (status === 204) {
-    response.writeHead(status);
-    response.end();
-    return;
-  }
-  response.writeHead(status, headers);
-  response.end(JSON.stringify(payload));
 }

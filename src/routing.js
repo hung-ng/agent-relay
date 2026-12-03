@@ -1,5 +1,11 @@
 import { validateIdentifier } from "./identifiers.js";
 
+export function messageTypeExpectsReply(type) {
+  if (typeof type !== "string") return false;
+  // Older SQLite drivers exposed only the prefix before a NUL in a stored type.
+  return ["message", "request", "task"].includes(type.split("\0", 1)[0]);
+}
+
 export function normalizeJobPayload({ kind, payload, sourceHost = null, targetHost = null }) {
   const normalizedPayload = isRecord(payload) ? { ...payload } : {};
   if (kind !== "network.probe") return normalizedPayload;
@@ -23,6 +29,12 @@ export function requiredCapabilityForJob({ kind, capability, payload }) {
   return normalizedCapability || validateIdentifier(kind, "kind");
 }
 
+export function requiredAgentKindForJob(kind, payload) {
+  if (kind !== "agent.task") return null;
+  const hasCodexMode = ["read_only", "write"].includes(payload?.execution_mode);
+  return payload?.workflow || hasCodexMode ? "codex" : null;
+}
+
 export function normalizeCapabilities(capabilities) {
   if (!Array.isArray(capabilities)) return [];
   return [...new Set(capabilities.map(normalizeCapability).filter(Boolean))];
@@ -38,4 +50,8 @@ export function normalizeMetadata(metadata) {
 
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function defaultWorkerCapabilities(kind) {
+  return kind === "probe" ? ["network.probe"] : ["agent.task"];
 }

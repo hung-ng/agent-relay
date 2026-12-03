@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
+import { sendJson, stringifyRelayJson } from "./http.js";
+import { isSqliteLockError } from "./store.js";
 
 const SERVER_INFO = {
   name: "agent-relay",
@@ -60,7 +63,7 @@ export function mcpTools() {
     },
     {
       name: "wait_for_message",
-      description: "Wait briefly for a new message addressed to an agent.",
+      description: "Wait briefly for the oldest unacknowledged message addressed to an agent.",
       inputSchema: {
         type: "object",
         required: ["agent_id"],
@@ -148,7 +151,8 @@ export function createMcpHandler({ store, publish }) {
     try {
       body = await readJsonBody(request);
     } catch (error) {
-      return sendJson(response, error.status ?? 400, jsonRpcError(null, -32700, error.message));
+      const headers = error.closeConnection ? { connection: "close" } : {};
+      return sendJson(response, error.status ?? 400, jsonRpcError(null, -32700, error.message), headers);
     }
     if (body.jsonrpc !== "2.0" || typeof body.method !== "string") {
       return sendJson(response, 400, jsonRpcError(body.id ?? null, -32600, "invalid JSON-RPC request"));
@@ -158,14 +162,21 @@ export function createMcpHandler({ store, publish }) {
       response.end();
       return;
     }
+    const controller = new AbortController();
+    const disconnect = () => controller.abort();
+    response.once("close", disconnect);
+    if (response.destroyed) disconnect();
     try {
-      const result = await handleRequest(body, { store, publish });
+      const result = await handleRequest(body, { store, publish, signal: controller.signal });
+      if (controller.signal.aborted) return;
       const sessionId = request.headers?.["mcp-session-id"] ?? (body.method === "initialize" ? randomUUID() : null);
       if (sessionId) response.setHeader("Mcp-Session-Id", sessionId);
       response.setHeader("MCP-Protocol-Version", PROTOCOL_VERSION);
       return sendJson(response, 200, { jsonrpc: "2.0", id: body.id ?? null, result });
     } catch (error) {
       return sendJson(response, 200, jsonRpcError(body.id ?? null, error.rpcCode ?? -32603, error.message));
+    } finally {
+      response.off("close", disconnect);
     }
   };
 }
@@ -193,7 +204,7 @@ async function handleRequest(body, context) {
   }
 }
 
-async function callTool(name, args, { store, publish }) {
+async function callTool(name, args, { store, publish, signal }) {
   validateToolArguments(name, args);
   let value;
   switch (name) {
@@ -210,23 +221,23 @@ async function callTool(name, args, { store, publish }) {
       value = store.listAgents();
       break;
     case "send_message": {
-      const message = store.createMessage({
+      value = store.createMessage({
         id: args.id,
         sender: args.sender,
         recipient: args.recipient,
         type: args.type ?? "message",
         conversationId: args.conversation_id ?? null,
         payload: { body: args.body }
+      }, {
+        onCreated: (message) => publish(message.recipient, "message.created", message)
       });
-      publish(message.recipient, "message.created", message);
-      value = message;
       break;
     }
     case "get_inbox":
       value = store.getMessages(args.agent_id, args.limit);
       break;
     case "wait_for_message":
-      value = await waitForMessage(store, args.agent_id, args.timeout_ms);
+      value = await waitForMessage(store, args.agent_id, args.timeout_ms, signal);
       break;
     case "ack_message":
       value = store.acknowledgeMessage(args.message_id);
@@ -257,13 +268,13 @@ async function callTool(name, args, { store, publish }) {
       if (!value) throw new Error(`job not found: ${args.job_id}`);
       break;
     case "wait_for_job":
-      value = await waitForJob(store, args.job_id, args.timeout_ms);
+      value = await waitForJob(store, args.job_id, args.timeout_ms, signal);
       break;
     default:
       throw new Error(`unknown tool: ${name}`);
   }
   return {
-    content: [{ type: "text", text: JSON.stringify(value) }],
+    content: [{ type: "text", text: stringifyRelayJson(value) }],
     ...(value !== null && typeof value === "object" && !Array.isArray(value) ? { structuredContent: value } : {})
   };
 }
@@ -291,31 +302,47 @@ function validateToolArguments(name, args) {
   }
 }
 
-async function waitForJob(store, id, timeoutMs = 10000) {
-  const deadline = Date.now() + Math.min(Math.max(Number(timeoutMs) || 10000, 100), 30000);
-  while (Date.now() < deadline) {
-    const job = store.getJob(id);
-    if (!job) throw new Error(`job not found: ${id}`);
-    if (["completed", "failed", "cancelled"].includes(job.status)) return job;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  return store.getJob(id);
+function waitForJob(store, id, timeoutMs, signal) {
+  return pollUntil({
+    read: () => {
+      const job = store.getJob(id, { waitForLock: false });
+      if (!job) throw new Error(`job not found: ${id}`);
+      return job;
+    },
+    ready: (job) => ["completed", "failed", "cancelled"].includes(job.status),
+    timeoutMs,
+    signal
+  });
 }
 
-async function waitForMessage(store, agentId, timeoutMs = 10000) {
-  const deadline = Date.now() + Math.min(Math.max(Number(timeoutMs) || 10000, 100), 30000);
-  while (Date.now() < deadline) {
-    const message = store.getPendingMessages(agentId, 1)[0];
-    if (message) return message;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  return null;
+function waitForMessage(store, agentId, timeoutMs, signal) {
+  return pollUntil({
+    read: () => store.getPendingMessages(agentId, 1, { waitForLock: false })[0] ?? null,
+    ready: Boolean,
+    timeoutMs,
+    signal
+  });
 }
 
-function sendJson(response, status, payload) {
-  if (response.writableEnded || response.destroyed) return;
-  response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
-  response.end(JSON.stringify(payload));
+async function pollUntil({ read, ready, timeoutMs = 10000, signal }) {
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    signal.throwIfAborted();
+    let value;
+    let lockError;
+    try { value = read(); }
+    catch (error) {
+      if (!isSqliteLockError(error)) throw error;
+      lockError = error;
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      if (lockError) throw lockError;
+      return value;
+    }
+    if (!lockError && ready(value)) return value;
+    await delay(Math.min(100, Math.ceil(remaining)), undefined, { signal });
+  }
 }
 
 function jsonRpcError(id, code, message, data) {

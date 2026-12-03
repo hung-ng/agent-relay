@@ -1,11 +1,26 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import process from "node:process";
 import path from "node:path";
+import timers from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { jsonExceedsDepth } from "./body.js";
+import { normalizeRecordId } from "./identifiers.js";
+import { defaultWorkerCapabilities } from "./routing.js";
 import { createServer } from "./server.js";
 import { Worker } from "./worker.js";
 import { buildTaskPayload, listWorkflows } from "./workflows.js";
-import { requestJson } from "./http.js";
+import { isRetryableRelayError, normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "./http.js";
+
+const TASK_POLL_INTERVAL_MS = 500;
+const TASK_POST_TIMEOUT_MS = 60_000;
+const TASK_POST_MAX_ATTEMPTS = 2;
+const TASK_ACTION_VALUE_FLAGS = {
+  run: ["requested-by", "target-agent", "source-host", "target-host", "workflow", "prompt", "cwd", "max-attempts", "wait-ms"],
+  status: ["job-id"],
+  wait: ["job-id", "wait-ms"],
+  cancel: ["job-id", "requested-by"]
+};
 
 export async function main(argv = process.argv.slice(2)) {
   const [command = "help", ...rawArgs] = argv;
@@ -22,27 +37,44 @@ export async function main(argv = process.argv.slice(2)) {
   }
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) await main();
+if (isMainModule()) await main();
+
+function isMainModule() {
+  const scriptPath = process.argv[1];
+  if (!scriptPath) return false;
+  const modulePath = fileURLToPath(import.meta.url);
+  if (path.resolve(scriptPath) === modulePath) return true;
+  try {
+    return realpathSync(scriptPath) === modulePath;
+  } catch {
+    return false;
+  }
+}
 
 async function runServer(options) {
-  const port = Number(options.port ?? process.env.PORT ?? 8787);
+  const portValue = options.port ?? process.env.PORT ?? 8787;
+  const port = Number(portValue);
   const host = options.host ?? process.env.HOST ?? "127.0.0.1";
+  if (typeof host !== "string" || !host.trim()) throw new Error("--host must name a bind address");
+  if (typeof portValue === "boolean" || !String(portValue).trim() || !Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("--port must be an integer from 0 to 65535");
+  }
   const app = createServer({ dbPath: options.db ?? process.env.AGENT_RELAY_DB ?? "./data/agent-relay.db", token: options.token ?? process.env.AGENT_RELAY_TOKEN });
-  await new Promise((resolve, reject) => {
-    const onError = (error) => {
-      app.close();
-      reject(error);
-    };
-    app.server.once("error", onError);
-    app.server.listen(port, host, () => {
-      app.server.off("error", onError);
-      const address = app.server.address();
-      const boundPort = typeof address === "object" && address ? address.port : port;
-      console.log(`agent-relay listening on http://${host}:${boundPort}`);
-      resolve();
+  try {
+    await new Promise((resolve, reject) => {
+      app.server.once("error", reject);
+      app.server.listen(port, host, () => {
+        app.server.off("error", reject);
+        const address = app.server.address();
+        const boundPort = typeof address === "object" && address ? address.port : port;
+        console.log(`agent-relay listening on http://${host}:${boundPort}`);
+        resolve();
+      });
     });
-  });
+  } catch (error) {
+    app.close();
+    throw error;
+  }
   const shutdown = () => { app.close(); process.exit(0); };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
@@ -60,7 +92,7 @@ async function runWorker(options) {
   const configuredCapabilities = options.capabilities ?? process.env.AGENT_CAPABILITIES;
   const capabilities = configuredCapabilities
     ? configuredCapabilities.split(",").map((value) => value.trim()).filter(Boolean)
-    : (kind === "probe" ? ["network.probe"] : ["agent.task"]);
+    : defaultWorkerCapabilities(kind);
   const worker = new Worker({
     serverUrl: server,
     agentId,
@@ -79,12 +111,20 @@ async function runWorker(options) {
 }
 
 async function runTask(action, options) {
-  if (!["run", "status", "wait", "cancel"].includes(action)) {
+  if (!Object.hasOwn(TASK_ACTION_VALUE_FLAGS, action)) {
     console.error(`unknown task action: ${action}`);
     process.exitCode = 2;
     return;
   }
-  const server = options.server ?? process.env.AGENT_RELAY_URL;
+  const valueFlags = ["server", "token", "id", ...TASK_ACTION_VALUE_FLAGS[action]];
+  const missingValue = valueFlags.find((flag) => options[flag.replaceAll("-", "_")] === true);
+  if (missingValue) {
+    console.error(`--${missingValue} requires a value`);
+    process.exitCode = 2;
+    return;
+  }
+  const serverOption = options.server ?? process.env.AGENT_RELAY_URL;
+  const server = serverOption ? normalizeRelayBaseUrl(serverOption, "--server") : serverOption;
   const requestedBy = options.requested_by ?? process.env.AGENT_ID ?? "cli@local";
   const headers = {
     ...(options.token ?? process.env.AGENT_RELAY_TOKEN
@@ -101,20 +141,19 @@ async function runTask(action, options) {
       return;
     }
     if (action === "cancel") {
-      const result = await requestJson(`${server.replace(/\/$/, "")}/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
-        method: "POST",
+      const job = await postJobAction(`${server}/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        jobId,
         headers,
-        body: {}
+        body: {},
+        action: "cancellation"
       });
-      console.log(JSON.stringify(result.job, null, 2));
+      printJob(job);
       return;
     }
-    const job = action === "status"
-      ? await getJob(server, jobId, headers)
-      : (await waitForJob(server, jobId, { headers, timeoutMs: parseWaitMs(options.wait_ms) })).job;
-    console.log(JSON.stringify(job, null, 2));
-    if (action === "wait" && !isTerminal(job.status)) process.exitCode = 3;
-    if (["failed", "cancelled"].includes(job.status)) process.exitCode = 1;
+    const result = action === "status"
+      ? { job: await getJob(server, jobId, headers), timedOut: false }
+      : await waitForJob(server, jobId, { headers, timeoutMs: parseWaitMs(options.wait_ms) });
+    printTaskResult(result, jobId);
     return;
   }
   const targetAgent = options.target_agent ?? null;
@@ -139,7 +178,7 @@ async function runTask(action, options) {
   }
 
   const body = {
-    ...(options.id === undefined ? {} : { id: options.id }),
+    id: normalizeRecordId(options.id, "job id"),
     kind: "agent.task",
     capability: payload.execution_mode === "write" ? "agent.task.write" : "agent.task",
     requested_by: requestedBy,
@@ -149,29 +188,111 @@ async function runTask(action, options) {
     max_attempts: options.max_attempts === undefined ? undefined : Number(options.max_attempts),
     payload
   };
-  const created = await requestJson(`${server.replace(/\/$/, "")}/v1/jobs`, { method: "POST", headers, body });
+  const submitted = await postJobAction(`${server}/v1/jobs`, { jobId: body.id, body, headers, action: "submission" });
   const waitMs = parseWaitMs(options.wait_ms);
-  const waited = waitMs === 0
-    ? { job: created.job, timedOut: false }
-    : await waitForJob(server, created.job.id, { headers, timeoutMs: waitMs });
-  const job = waited.job;
-  console.log(JSON.stringify(job, null, 2));
-  if (waited.timedOut) process.exitCode = 3;
+  let waited;
+  try {
+    waited = waitMs === 0
+      ? { job: submitted, timedOut: false }
+      : await waitForJob(server, submitted.id, { headers, timeoutMs: waitMs, initialJob: submitted });
+  } catch (error) {
+    if (!submitted?.id) throw error;
+    printJob(submitted);
+    throw new Error(`job ${submitted.id} was submitted but waiting failed: ${error.message}`, { cause: error });
+  }
+  printTaskResult(waited, submitted.id);
+}
+
+async function postJobAction(url, { jobId, body, headers, action }) {
+  const validStatus = action === "cancellation" ? isTerminal : isJobStatus;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(), TASK_POST_TIMEOUT_MS);
+  let unconfirmed = false;
+  try {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const result = await requestJson(url, { method: "POST", body, headers, signal });
+        const job = result?.job;
+        if (typeof job?.id === "string" && job.id && job.id !== jobId) {
+          unconfirmed = true;
+          throw new Error(`relay returned a receipt for job ${job.id}`);
+        }
+        if (job?.id !== jobId || !validStatus(job.status)) {
+          throw Object.assign(new Error(`relay returned an invalid job ${action} receipt`), { code: "EINVALIDJSON" });
+        }
+        return job;
+      } catch (error) {
+        const retryable = isRetryableRelayError(error) || error?.code === "EINVALIDJSON";
+        unconfirmed ||= retryable || signal.aborted;
+        if (!retryable || signal.aborted || attempt === TASK_POST_MAX_ATTEMPTS) throw error;
+        const delayMs = Math.max(TASK_POLL_INTERVAL_MS, error.retryAfterMs ?? 0);
+        await timers.setTimeout(Math.min(delayMs, TASK_POST_TIMEOUT_MS), undefined, { signal });
+      }
+    }
+  } catch (error) {
+    if (!unconfirmed) throw error;
+    const message = signal.aborted ? `${action} timed out` : error.message;
+    throw new Error(`could not confirm ${action} for job ${jobId}: ${message}`, { cause: error });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function printTaskResult({ job, timedOut }, jobId) {
+  if (timedOut) {
+    process.exitCode = 3;
+    if (!job) {
+      console.error(`timed out waiting for job ${jobId} before receiving its status`);
+      return;
+    }
+  }
+  printJob(job);
   if (["failed", "cancelled"].includes(job.status)) process.exitCode = 1;
 }
 
-async function getJob(server, id, headers) {
-  const result = await requestJson(`${server.replace(/\/$/, "")}/v1/jobs/${encodeURIComponent(id)}`, { headers });
-  return result.job;
+function printJob(job) {
+  console.log(stringifyRelayJson(job, jsonExceedsDepth(job) ? undefined : 2));
 }
 
-async function waitForJob(server, id, { headers, timeoutMs }) {
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
+async function getJob(server, id, headers, signal) {
+  const result = await requestJson(`${server}/v1/jobs/${encodeURIComponent(id)}`, { headers, signal });
+  const job = result?.job;
+  if (!isJobStatus(job?.status)) {
+    throw new Error("relay returned an invalid job status");
+  }
+  if (job.id !== id) throw new Error(`relay returned a status receipt without the expected job ID ${id}`);
+  return job;
+}
+
+async function waitForJob(server, id, { headers, timeoutMs, initialJob = null }) {
+  if (timeoutMs === 0) {
     const job = await getJob(server, id, headers);
-    if (isTerminal(job.status)) return { job, timedOut: false };
-    if (Date.now() >= deadline) return { job, timedOut: true };
-    await delay(Math.min(500, Math.max(deadline - Date.now(), 1)));
+    return { job, timedOut: !isTerminal(job.status) };
+  }
+  if (initialJob && isTerminal(initialJob.status)) return { job: initialJob, timedOut: false };
+
+  let job = initialJob;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.ceil(timeoutMs));
+  try {
+    while (true) {
+      let pollDelayMs = TASK_POLL_INTERVAL_MS;
+      try {
+        job = await getJob(server, id, headers, controller.signal);
+        if (isTerminal(job.status)) return { job, timedOut: false };
+      } catch (error) {
+        const missingRoute = error?.status === 404 && error.message !== "job not found";
+        if (!missingRoute && !isRetryableRelayError(error)) throw error;
+        pollDelayMs = Math.max(pollDelayMs, error.retryAfterMs ?? 0);
+      }
+      await timers.setTimeout(Math.min(pollDelayMs, timeoutMs), undefined, { signal: controller.signal });
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    return { job, timedOut: true };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -185,8 +306,8 @@ function isTerminal(status) {
   return ["completed", "failed", "cancelled"].includes(status);
 }
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function isJobStatus(status) {
+  return status === "queued" || status === "running" || isTerminal(status);
 }
 
 export function parseArgs(args) {
@@ -199,7 +320,7 @@ export function parseArgs(args) {
     const inline = separator === -1 ? undefined : arg.slice(separator + 1);
     if (inline !== undefined) {
       result[key.replaceAll("-", "_")] = inline;
-    } else if (args[index + 1] && !args[index + 1].startsWith("--")) {
+    } else if (index + 1 < args.length && !args[index + 1].startsWith("--")) {
       result[key.replaceAll("-", "_")] = args[++index];
     } else {
       result[key.replaceAll("-", "_")] = true;

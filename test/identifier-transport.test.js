@@ -104,6 +104,10 @@ test("dispatch validates its ID before lookup and ignores unused replay fields",
   const context = {
     store: {
       getJob(id) { lookups.push(id); return id === "stable" ? existing : null; },
+      createDispatchedJob(_id, resolveInput) {
+        resolveInput();
+        assert.fail("invalid new identifiers reached job creation");
+      },
       findAgentForHost() { assert.fail("invalid new identifiers reached host routing"); },
       agentSupports() { assert.fail("invalid new identifiers reached capability routing"); }
     },
