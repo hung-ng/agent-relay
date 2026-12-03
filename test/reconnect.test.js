@@ -498,6 +498,44 @@ test("heartbeat registration delays carry over when the event stream disconnects
   assert.equal(app.store.getAgent("worker").status, "online");
 });
 
+test("ambiguous heartbeat responses leave registration alone and recovery running", async (t) => {
+  const cases = [
+    ["proxy 404", new Response("<h1>Not found</h1>", { status: 404 }), { status: 404 }],
+    ["route 404", Response.json({ error: "not found" }, { status: 404 }), { status: 404 }],
+    ["missing heartbeat receipt", Response.json({}), { code: "EINVALIDJSON" }],
+    ["different agent", Response.json({ agent: { id: "other", host_id: "host" } }), { code: "EINVALIDJSON" }],
+    ["different host", Response.json({ agent: { id: "worker", host_id: "other" } }), { code: "EINVALIDJSON" }]
+  ];
+  for (const [name, response, error] of cases) await t.test(name, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    const requests = mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    let replaceHeartbeat = true;
+    t.mock.method(globalThis, "fetch", (url, options) => {
+      if (new URL(url).pathname === "/v1/agents/worker/heartbeat" && replaceHeartbeat) {
+        replaceHeartbeat = false;
+        return response;
+      }
+      return relayFetch(url, options);
+    });
+    worker.runAgentTask = async ({ prompt }) => ({ stdout: prompt });
+    await worker.register();
+    const job = app.store.createJob({
+      id: "missed", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "recover" }
+    });
+
+    await assert.rejects(worker.heartbeat(), error);
+    await worker.drainPromise;
+    assert.equal(requests.filter(({ path }) => path === "/v1/agents/register").length, 1);
+    assert.equal(app.store.getJob(job.id).status, "completed");
+    await worker.heartbeat();
+  });
+});
+
 test("wall-clock changes do not shorten or extend a registration cooldown", async (t) => {
   for (const shift of [-3_600_000, 3_600_000]) {
     await t.test(shift > 0 ? "clock moves forward" : "clock moves backward", async (t) => {
@@ -807,6 +845,45 @@ test("job status recovery honors Retry-After without delaying other jobs", async
     } else {
       assert.equal(review.aborted, true);
     }
+  });
+});
+
+test("workers discard results when status polling cancels a claim", { timeout: 3000 }, async (t) => {
+  for (const phase of ["execution", "upload"]) await t.test(`during ${phase}`, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+      logger: { error() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    const reachedPhase = Promise.withResolvers();
+    const completeRoute = "/v1/jobs/review/complete";
+    const requests = mockTransport(t, app, () => 0, (route) => {
+      if (phase !== "upload" || route !== completeRoute) return false;
+      reachedPhase.resolve();
+      return true;
+    });
+    worker.runAgentTask = async (_payload, { signal }) => {
+      if (phase === "execution") {
+        await new Promise((resolve) => {
+          signal.addEventListener("abort", resolve, { once: true });
+          reachedPhase.resolve();
+        });
+      }
+      return { stdout: "result" };
+    };
+    await worker.register();
+    const job = app.store.createJob({ id: "review", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+    worker.enqueueWork("job", job);
+    await reachedPhase.promise;
+
+    app.store.cancelJob(job.id);
+    await worker.reconcileActiveJobs();
+    await worker.drainPromise;
+
+    assert.equal(app.store.getJob(job.id).status, "cancelled");
+    assert.equal(worker.jobOutcomes.has(job.id), false);
+    assert.equal(requests.filter(({ path }) => path === completeRoute).length, phase === "upload" ? 1 : 0);
   });
 });
 

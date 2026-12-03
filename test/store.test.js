@@ -127,6 +127,49 @@ test("an expired job attempt cannot finish or fail a newer attempt", (t) => {
   assert.equal(store.completeJobBy(job.id, { fresh: true }, "worker", second.claim_token).status, "completed");
 });
 
+test("the coordinator recovers running claims when their registration is missing", async (t) => {
+  for (const trigger of ["registration", "heartbeat", "claim", "result", "maintenance"]) await t.test(trigger, (t) => {
+    const recovered = [];
+    const store = new Store(":memory:", { onRecoveredJob: (job) => recovered.push(job) });
+    t.after(() => store.close());
+    const worker = { id: "worker", hostId: "host", capabilities: ["agent.task"] };
+    const other = { ...worker, id: "other" };
+    store.registerAgent(worker);
+    store.registerAgent(other);
+    const create = (id, options) => store.createJob({ id, kind: "agent.task", requestedBy: "operator", ...options });
+    const claim = (id, agentId) => store.claimJobForAgent(id, agentId, { claimTokenVersion: 1 }).job;
+    const first = claim(create("retry").id, worker.id);
+    claim(create("final", { targetAgent: worker.id, maxAttempts: 1 }).id, worker.id);
+    const healthy = claim(create("healthy", { targetAgent: other.id }).id, other.id);
+    const finished = claim(create("finished", { targetAgent: worker.id }).id, worker.id);
+    const receipt = store.completeJobBy(finished.id, { accepted: true }, worker.id, finished.claim_token);
+    store.db.prepare("DELETE FROM agents WHERE id = ?").run(worker.id);
+
+    if (trigger === "registration") assert.equal(store.registerAgent(worker).status, "online");
+    if (trigger === "heartbeat") assert.equal(store.heartbeat(worker.id), null);
+    if (trigger === "claim") assert.equal(store.claimJobForAgent(first.id, worker.id).status, 403);
+    if (trigger === "result") assert.equal(store.completeJobBy(first.id, { stale: true }, worker.id, first.claim_token), null);
+    if (trigger === "maintenance") recovered.push(...store.refreshStaleJobs());
+
+    assert.deepEqual(recovered.map(({ id, status }) => [id, status]).sort(), [["final", "failed"], ["retry", "queued"]]);
+    assert.equal(store.getJob(first.id).claim_token, null);
+    assert.equal(store.getJob(first.id).retry_agent, worker.id);
+    assert.equal(store.getJob("final").claim_token, null);
+    assert.ok(store.getJob("final").completed_at);
+    assert.deepEqual(store.getJob(healthy.id), healthy);
+    assert.deepEqual(store.completeJobBy(finished.id, { accepted: true }, worker.id, finished.claim_token), receipt);
+
+    store.registerAgent(worker);
+    assert.deepEqual(store.getPendingWork(worker.id, 50, { idsOnly: true }).jobs, [{ id: first.id }]);
+    const replacement = claim(first.id, worker.id);
+    assert.equal(replacement.attempts, 2);
+    assert.notEqual(replacement.claim_token, first.claim_token);
+    assert.equal(store.completeJobBy(first.id, { stale: true }, worker.id, first.claim_token), null);
+    assert.deepEqual(store.completeJobBy(first.id, { fresh: true }, worker.id, replacement.claim_token).result, { fresh: true });
+    assert.equal(recovered.length, 2);
+  });
+});
+
 test("fractional and non-finite inbox limits cannot break SQLite reads", (t) => {
   const store = new Store(":memory:");
   t.after(() => store.close());
@@ -175,6 +218,7 @@ test("opening an older database migrates claims without losing a running job", a
   t.after(() => rm(root, { recursive: true, force: true }));
   const filename = path.join(root, "relay.db");
   const original = new Store(filename);
+  original.registerAgent({ id: "worker", hostId: "host" });
   const created = original.createJob({ kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "inspect" } });
   original.claimJob(created.id, "worker", { withToken: false });
   const legacy = original.createJob({ kind: "agent.task", requestedBy: "operator" });
@@ -198,6 +242,7 @@ test("opening an older database migrates claims without losing a running job", a
 test("the database clears retry hints when an older coordinator claims a job", (t) => {
   const store = new Store(":memory:");
   t.after(() => store.close());
+  store.registerAgent({ id: "first", hostId: "host" });
   const { id } = store.createJob({ kind: "agent.task", requestedBy: "operator" });
   const first = store.claimJob(id, "first");
   assert.equal(store.failJobBy(id, "retry", "first", first.claim_token).retry_agent, "first");
@@ -224,6 +269,7 @@ test("claim checks remain atomic when another database connection retries a job"
   const first = new Store(filename);
   const second = new Store(filename);
   t.after(() => { first.close(); second.close(); });
+  first.registerAgent({ id: "worker", hostId: "host" });
   const created = first.createJob({ kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
   const oldClaim = first.claimJob(created.id, "worker");
   const getJob = first.getJob.bind(first);

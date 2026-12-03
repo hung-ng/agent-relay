@@ -127,10 +127,7 @@ export class Worker {
               capabilities: this.capabilities
             }
           });
-          const agent = response?.agent;
-          if (!agent || agent.id !== this.agentId || agent.host_id !== this.hostId) {
-            throw Object.assign(new Error("relay did not confirm worker registration"), { code: "EINVALIDJSON" });
-          }
+          this.#confirmAgentReceipt(response, "registration");
         } catch (error) {
           if (isRetryableRelayError(error) && error.retryAfterMs > 0) {
             this.registrationRetryAt = performance.now() + Math.min(error.retryAfterMs, MAX_WORKER_RETRY_AFTER_MS);
@@ -143,9 +140,14 @@ export class Worker {
   }
 
   async heartbeat() {
-    await this.sendHeartbeat();
+    const errors = [];
+    try {
+      await this.sendHeartbeat();
+    } catch (error) {
+      errors.push(error);
+    }
     const passes = await Promise.allSettled([this.reconcileWork(), this.reconcileCachedJobOutcomes()]);
-    throwRecoveryErrors(passes.flatMap((pass) => pass.status === "rejected" ? [pass.reason] : []));
+    throwRecoveryErrors([...errors, ...passes.flatMap((pass) => pass.status === "rejected" ? [pass.reason] : [])]);
   }
 
   sendHeartbeat() {
@@ -153,9 +155,12 @@ export class Worker {
     if (!this.heartbeatPromise) {
       this.heartbeatPromise = (async () => {
         try {
-          await this.request(`/v1/agents/${encodeURIComponent(this.agentId)}/heartbeat`, { method: "POST", timeoutMs: HEARTBEAT_TIMEOUT_MS });
+          const response = await this.request(`/v1/agents/${encodeURIComponent(this.agentId)}/heartbeat`, {
+            method: "POST", timeoutMs: HEARTBEAT_TIMEOUT_MS
+          });
+          this.#confirmAgentReceipt(response, "heartbeat");
         } catch (error) {
-          if (error.status !== 404) throw error;
+          if (error?.status !== 404 || error.message !== "agent not found") throw error;
           if (!this.registrationPromise && this.registrationCooldownMs === 0) {
             await this.register({ timeoutMs: HEARTBEAT_TIMEOUT_MS });
           }
@@ -163,6 +168,13 @@ export class Worker {
       })().finally(() => { this.heartbeatPromise = null; });
     }
     return this.heartbeatPromise;
+  }
+
+  #confirmAgentReceipt(response, operation) {
+    const agent = response?.agent;
+    if (!agent || agent.id !== this.agentId || agent.host_id !== this.hostId) {
+      throw Object.assign(new Error(`relay did not confirm worker ${operation}`), { code: "EINVALIDJSON" });
+    }
   }
 
   async reconcileWork() {
@@ -698,6 +710,7 @@ export class Worker {
           action = "fail";
           body = { error: error.message, claim_token: job.claim_token };
         }
+        if (signal.aborted) return;
         outcome = { action, body, claimToken: job.claim_token, attempts: job.attempts };
         this.jobOutcomes.set(job.id, outcome);
       }
@@ -740,12 +753,12 @@ export class Worker {
       }
       active.replayAfterDelivery = status === "queued";
     } catch (error) {
-      if (signal.aborted || !active.hasPendingHint || error.status !== 409 || error.message !== "job claim is no longer current") {
+      if (!signal.aborted && (!active.hasPendingHint || error?.status !== 409 || error.message !== "job claim is no longer current")) {
         const retryAt = retryDeadline(error);
         if (retryAt !== undefined) this.jobOutcomeRetryAt.set(outcome, retryAt);
         throw error;
       }
-      active.replayAfterDelivery = true;
+      active.replayAfterDelivery = !signal.aborted;
     }
     if (this.jobOutcomes.get(id) === outcome) this.jobOutcomes.delete(id);
   }

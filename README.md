@@ -127,7 +127,7 @@ Jobs require a capability. The HTTP API uses `kind` as the capability by default
 
 Jobs retry up to three times by default. Set `max_attempts` from 1 to 10 when creating a job. A job returns to `queued` after a failed attempt or when its worker goes offline, and becomes `failed` after the final attempt, which gives callers a dead-letter state to inspect.
 
-If a worker returns after the 45-second stale threshold, the relay recovers its running jobs before renewing the registration. A late result cannot finish an expired attempt while the coordinator's scheduled recovery is delayed.
+The relay recovers running jobs whose worker registration is missing or past the 45-second stale threshold. It checks for these jobs before a worker registers again or reports a result, even if scheduled recovery is delayed.
 
 When an older job has no target, the relay keeps the retry in the last claimant's pending work. Another eligible worker can still claim it by ID.
 

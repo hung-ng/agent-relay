@@ -1562,6 +1562,7 @@ test("monitor aborts remaining requests after a failed check", async (t) => {
 
 test("failed jobs retry up to max attempts, then become failed", () => {
   const store = new Store(":memory:");
+  store.registerAgent({ id: "codex@test", hostId: "test", capabilities: ["agent.task"] });
   const job = store.createJob({
     kind: "agent.task",
     requiredCapability: "agent.task",

@@ -263,12 +263,12 @@ export class Store {
   }
 
   #withAgentJobRecovery(id, write) {
-    // Sample liveness after taking the write lock, before a renewal can hide an expired registration.
+    // Sample liveness under the write lock before registration makes the worker online.
     const { recovered, result } = this.#withWriteTransaction(() => {
       const time = Date.now();
       const timestamp = new Date(time).toISOString();
       const current = this.db.prepare("SELECT status, last_seen FROM agents WHERE id = ?").get(id);
-      const expired = current && effectiveAgentStatus(current, staleAgentCutoff(AGENT_STALE_AGE_MS, time)) === "offline";
+      const expired = !current || effectiveAgentStatus(current, staleAgentCutoff(AGENT_STALE_AGE_MS, time)) === "offline";
       const recovered = expired ? this.#requeueJobs(timestamp, id) : [];
       return { recovered, result: write(timestamp, expired) };
     });
@@ -347,7 +347,10 @@ export class Store {
   }
 
   #requeueJobs(timestamp, agentId) {
-    const owner = agentId === undefined ? "IN (SELECT id FROM agents WHERE status = 'offline')" : "= ?";
+    const owner = "COALESCE(jobs.claimed_by, jobs.target_agent)";
+    const expiredOwner = agentId === undefined
+      ? `${owner} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agents WHERE id = ${owner} AND status <> 'offline')`
+      : `${owner} = ?`;
     const parameters = agentId === undefined ? [timestamp] : [timestamp, agentId];
     const rows = this.db.prepare(`
       UPDATE jobs
@@ -356,7 +359,7 @@ export class Store {
           completed_at = CASE WHEN attempts >= max_attempts THEN ? ELSE NULL END,
           retry_agent = CASE WHEN attempts < max_attempts AND ${HAS_UNTARGETED_CLAIMANT} THEN claimed_by END,
           started_at = NULL, claimed_by = NULL, claim_token = NULL
-      WHERE status = 'running' AND COALESCE(claimed_by, target_agent) ${owner}
+      WHERE status = 'running' AND ${expiredOwner}
       RETURNING *, CAST(created_at AS TEXT) AS recovery_order,
         (${ADDRESSABLE_JOB_ID} AND ${readableTextSql("payload")}
           AND (result IS NULL OR ${readableTextSql("result")})) AS publishable

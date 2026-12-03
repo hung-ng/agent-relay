@@ -670,9 +670,11 @@ test("task cancel prints an already completed job unchanged", async (t) => {
   const output = t.mock.method(console, "log", () => {});
   const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
   t.after(() => app.close());
+  app.store.registerAgent({ id: "worker", hostId: "host" });
   const { id } = app.store.createJob({ id: "finished", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
   const claim = app.store.claimJob(id, "worker");
   const completed = app.store.completeJobBy(id, { ok: true }, "worker", claim.claim_token);
+  assert.equal(completed.status, "completed");
   const cancel = t.mock.method(globalThis, "fetch", (url, options) => dispatchToRelay(app, url, options));
 
   await main(["task", "cancel", "--server", "http://relay", "--token=", "--job-id", id, "--requested-by", "operator"]);

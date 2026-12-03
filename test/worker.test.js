@@ -371,7 +371,7 @@ test("a delayed heartbeat cannot discard a newer cached outcome", async () => {
   const current = { id: "job", kind: "agent.task", status: "running", claimed_by: "worker",
     attempts: 2, claim_token: "new", payload: { prompt: "work" } };
   worker.request = async (route) => {
-    if (route.endsWith("/heartbeat")) return {};
+    if (route.endsWith("/heartbeat")) return { agent: { id: "worker", host_id: "host" } };
     if (route === "/v1/jobs/job") { startedRead(); return slowRead; }
     if (route.endsWith("/claim")) return { job: current };
     if (route.endsWith("/complete")) {
@@ -484,8 +484,12 @@ test("heartbeat catches cancellation missed by the event stream", async () => {
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex" });
   const job = { id: "job", kind: "agent.task", payload: { prompt: "slow" },
     status: "running", claimed_by: "worker", attempts: 1, claim_token: "claim" };
-  worker.request = async (route) => route.endsWith("/claim") ? { job }
-    : route === "/v1/jobs/job" ? { job: { ...job, status: "cancelled" } } : {};
+  worker.request = async (route) => {
+    if (route.endsWith("/heartbeat")) return { agent: { id: "worker", host_id: "host" } };
+    if (route.endsWith("/claim")) return { job };
+    if (route === "/v1/jobs/job") return { job: { ...job, status: "cancelled" } };
+    return {};
+  };
   let started;
   const running = new Promise((resolve) => { started = resolve; });
   let cancelled = false;
