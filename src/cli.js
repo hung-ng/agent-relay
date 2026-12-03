@@ -2,6 +2,7 @@
 import { realpathSync } from "node:fs";
 import process from "node:process";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "./server.js";
 import { Worker } from "./worker.js";
@@ -121,12 +122,10 @@ async function runTask(action, options) {
       console.log(JSON.stringify(result.job, null, 2));
       return;
     }
-    const job = action === "status"
-      ? await getJob(server, jobId, headers)
-      : (await waitForJob(server, jobId, { headers, timeoutMs: parseWaitMs(options.wait_ms) })).job;
-    console.log(JSON.stringify(job, null, 2));
-    if (action === "wait" && !isTerminal(job.status)) process.exitCode = 3;
-    if (["failed", "cancelled"].includes(job.status)) process.exitCode = 1;
+    const result = action === "status"
+      ? { job: await getJob(server, jobId, headers), timedOut: false }
+      : await waitForJob(server, jobId, { headers, timeoutMs: parseWaitMs(options.wait_ms) });
+    printTaskResult(result, jobId);
     return;
   }
   const targetAgent = options.target_agent ?? null;
@@ -165,25 +164,48 @@ async function runTask(action, options) {
   const waitMs = parseWaitMs(options.wait_ms);
   const waited = waitMs === 0
     ? { job: created.job, timedOut: false }
-    : await waitForJob(server, created.job.id, { headers, timeoutMs: waitMs });
-  const job = waited.job;
+    : await waitForJob(server, created.job.id, { headers, timeoutMs: waitMs, initialJob: created.job });
+  printTaskResult(waited, created.job.id);
+}
+
+function printTaskResult({ job, timedOut }, jobId) {
+  if (timedOut) {
+    process.exitCode = 3;
+    if (!job) {
+      console.error(`timed out waiting for job ${jobId} before receiving its status`);
+      return;
+    }
+  }
   console.log(JSON.stringify(job, null, 2));
-  if (waited.timedOut) process.exitCode = 3;
   if (["failed", "cancelled"].includes(job.status)) process.exitCode = 1;
 }
 
-async function getJob(server, id, headers) {
-  const result = await requestJson(`${server.replace(/\/$/, "")}/v1/jobs/${encodeURIComponent(id)}`, { headers });
+async function getJob(server, id, headers, signal) {
+  const result = await requestJson(`${server.replace(/\/$/, "")}/v1/jobs/${encodeURIComponent(id)}`, { headers, signal });
   return result.job;
 }
 
-async function waitForJob(server, id, { headers, timeoutMs }) {
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
+async function waitForJob(server, id, { headers, timeoutMs, initialJob = null }) {
+  if (timeoutMs === 0) {
     const job = await getJob(server, id, headers);
-    if (isTerminal(job.status)) return { job, timedOut: false };
-    if (Date.now() >= deadline) return { job, timedOut: true };
-    await delay(Math.min(500, Math.max(deadline - Date.now(), 1)));
+    return { job, timedOut: !isTerminal(job.status) };
+  }
+  if (initialJob && isTerminal(initialJob.status)) return { job: initialJob, timedOut: false };
+
+  let job = initialJob;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.ceil(timeoutMs));
+  try {
+    while (true) {
+      job = await getJob(server, id, headers, controller.signal);
+      if (isTerminal(job.status)) return { job, timedOut: false };
+      await delay(500, undefined, { signal: controller.signal });
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    return { job, timedOut: true };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -195,10 +217,6 @@ export function parseWaitMs(value) {
 
 function isTerminal(status) {
   return ["completed", "failed", "cancelled"].includes(status);
-}
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function parseArgs(args) {

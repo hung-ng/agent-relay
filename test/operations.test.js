@@ -41,8 +41,9 @@ await backupDatabase({ dbPath: process.argv[2], backupDir: process.argv[3], cloc
   return { child, exited };
 }
 
-test("backs up SQLite data, checks integrity, and prunes old backups", async () => {
+test("backs up SQLite data, prunes old snapshots, and preserves manual copies", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const dbPath = path.join(root, "agent-relay.db");
   const backupDir = path.join(root, "backups");
   const store = new Store(dbPath);
@@ -51,6 +52,10 @@ test("backs up SQLite data, checks integrity, and prunes old backups", async () 
 
   const first = await backupDatabase({ dbPath, backupDir, retention: 2, clock: () => new Date("2026-10-17T12:00:00.000Z") });
   await chmod(first.path, 0o644);
+  const manualCopy = "agent-relay-20261017.db";
+  const manualPath = path.join(backupDir, manualCopy);
+  const manualContents = await readFile(first.path);
+  await writeFile(manualPath, manualContents, { mode: 0o600 });
   const second = await backupDatabase({ dbPath, backupDir, retention: 2, clock: () => new Date("2026-10-17T12:00:01.000Z") });
   assert.equal((await stat(first.path)).mode & 0o777, 0o600);
   const final = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-17T12:00:02.000Z") });
@@ -58,11 +63,11 @@ test("backs up SQLite data, checks integrity, and prunes old backups", async () 
 
   assert.equal(first.integrity, "ok");
   assert.equal(second.integrity, "ok");
-  assert.deepEqual(files.filter((name) => name.endsWith(".db")).length, 1);
+  assert.deepEqual(files.filter((name) => name.endsWith(".db")).sort(), [manualCopy, path.basename(final.path)].sort());
+  assert.deepEqual(await readFile(manualPath), manualContents);
   assert.equal(final.integrity, "ok");
   assert.ok((await stat(final.path)).size > 0);
   assert.equal((await stat(final.path)).mode & 0o777, 0o600);
-  await rm(root, { recursive: true, force: true });
 });
 
 test("a backup rejects a missing source without creating an empty database", async (t) => {

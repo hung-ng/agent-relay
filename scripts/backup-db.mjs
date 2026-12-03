@@ -4,6 +4,9 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { chmod, mkdir, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 
+const BACKUP_FILENAME = /^agent-relay-\d{8}T\d{9}Z\.db$/;
+const PARTIAL_SUFFIX = ".partial";
+
 export async function backupDatabase({
   dbPath = process.env.AGENT_RELAY_DB ?? path.resolve("data/agent-relay.db"),
   backupDir = process.env.AGENT_RELAY_BACKUP_DIR ?? path.resolve("data/backups"),
@@ -15,7 +18,7 @@ export async function backupDatabase({
   const stamp = clock().toISOString().replace(/[-:]/g, "").replace(".", "");
   await mkdir(backupDir, { recursive: true, mode: 0o700 });
   const backupPath = path.join(backupDir, `agent-relay-${stamp}.db`);
-  const partialPath = `${backupPath}.partial`;
+  const partialPath = `${backupPath}${PARTIAL_SUFFIX}`;
   let source = new DatabaseSync(dbPath, { readOnly: true });
   let release;
   let ownsPartial = false;
@@ -75,7 +78,8 @@ function sameFile(left, right) {
 
 async function cleanPartialBackups(backupDir, sourceIdentity) {
   for (const entry of await readdir(backupDir, { withFileTypes: true })) {
-    if (!entry.isFile() || !/^agent-relay-\d{8}T\d{9}Z\.db\.partial$/.test(entry.name)) continue;
+    if (!entry.isFile() || !entry.name.endsWith(PARTIAL_SUFFIX)) continue;
+    if (!BACKUP_FILENAME.test(entry.name.slice(0, -PARTIAL_SUFFIX.length))) continue;
     const filename = path.join(backupDir, entry.name);
     const candidate = await stat(filename, { bigint: true });
     if (!sameFile(candidate, sourceIdentity)) await unlink(filename);
@@ -95,7 +99,7 @@ function verifyIntegrity(filename) {
 async function pruneBackups(backupDir, retention, currentBackup, sourceIdentity) {
   const names = [];
   for (const entry of await readdir(backupDir, { withFileTypes: true })) {
-    if (!entry.isFile() || !/^agent-relay-[0-9TZ]+\.db$/.test(entry.name) || entry.name === currentBackup) continue;
+    if (!entry.isFile() || !BACKUP_FILENAME.test(entry.name) || entry.name === currentBackup) continue;
     const candidate = await stat(path.join(backupDir, entry.name), { bigint: true });
     if (!sameFile(candidate, sourceIdentity)) names.push(entry.name);
   }

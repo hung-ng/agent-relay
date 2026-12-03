@@ -249,21 +249,22 @@ export class Store {
     return rows.map((row) => this.#message(row));
   }
 
-  getPendingWork(agentId, limit = 50) {
+  getPendingWork(agentId, limit = 50, { idsOnly = false } = {}) {
     validateAgentId(agentId);
     const boundedLimit = normalizeLimit(limit);
+    const columns = idsOnly ? "id" : "*";
     const messages = this.db.prepare(`
-      SELECT * FROM messages
+      SELECT ${columns} FROM messages
       WHERE recipient = ? AND status IN ('queued', 'delivered')
       ORDER BY created_at ASC
       LIMIT ?
-    `).all(agentId, boundedLimit).map((row) => this.#message(row));
+    `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#message(row));
     const jobs = this.db.prepare(`
-      SELECT * FROM jobs
+      SELECT ${columns} FROM jobs
       WHERE target_agent = ? AND status IN ('queued', 'running')
       ORDER BY created_at ASC
       LIMIT ?
-    `).all(agentId, boundedLimit).map((row) => this.#job(row));
+    `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#job(row));
     return { messages, jobs };
   }
 

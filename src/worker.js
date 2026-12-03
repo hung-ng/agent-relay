@@ -204,7 +204,7 @@ export class Worker {
   }
 
   async readPending() {
-    const pending = await this.request(`/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=200`);
+    const pending = await this.request(`/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=200&ids_only=1`);
     for (const message of pending.messages ?? []) this.enqueueWork("message", message);
     for (const job of pending.jobs ?? []) this.enqueueWork("job", job);
   }

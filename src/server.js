@@ -117,7 +117,9 @@ export function createServer({
         const actor = agentIdentity(request);
         if (!actor) return sendJson(response, 401, { error: "x-agent-id is required" });
         if (actor !== agentId) return sendJson(response, 403, { error: "agent identity does not match agent_id" });
-        return sendJson(response, 200, store.getPendingWork(agentId, url.searchParams.get("limit")));
+        const limit = url.searchParams.get("limit");
+        const idsOnly = url.searchParams.get("ids_only") === "1";
+        return sendJson(response, 200, store.getPendingWork(agentId, limit, { idsOnly }));
       }
       const messageAction = url.pathname.match(/^\/v1\/messages\/([^/]+)\/(ack|deliver)$/);
       if (messageAction && request.method === "POST") {

@@ -205,6 +205,48 @@ test("heartbeat restores registration and drains work beyond a pending batch", {
   assert.deepEqual(errors, []);
 });
 
+test("worker replay lists IDs and fetches full records before execution", { timeout: 10_000 }, async (t) => {
+  const { app, worker, request, errors } = await startRelay(t);
+  const largeText = "x".repeat(800_000);
+  const messageBody = `message ${largeText}`;
+  const jobPrompt = `job ${largeText}`;
+  await worker.register();
+  const { message } = await request("/v1/messages", {
+    method: "POST", body: { sender: "operator", recipient: "worker", payload: { body: messageBody } }
+  });
+  const job = app.store.createJob({
+    kind: "agent.task", requestedBy: "operator", targetAgent: "worker", requiredCapability: "agent.task", payload: { prompt: jobPrompt }
+  });
+  app.store.markMessageDelivered(message.id);
+  app.store.claimJob(job.id, "worker");
+
+  const pending = await request("/v1/pending?agent_id=worker", { headers: { "x-agent-id": "worker" } });
+  assert.equal(pending.messages[0].payload.body === messageBody, true);
+  assert.equal(pending.jobs[0].payload.prompt === jobPrompt, true);
+
+  const realRequest = worker.request.bind(worker);
+  let replayResponse;
+  worker.request = async (route, options) => {
+    const response = await realRequest(route, options);
+    if (route.startsWith("/v1/pending?")) replayResponse = response;
+    return response;
+  };
+  const executed = [];
+  worker.runAgentTask = async ({ prompt }) => {
+    assert.ok(prompt === messageBody || prompt === jobPrompt);
+    executed.push(prompt === messageBody ? message.id : job.id);
+    return { stdout: "done" };
+  };
+  await worker.replayPending();
+  await worker.drainPromise;
+
+  assert.deepEqual(replayResponse, { messages: [{ id: message.id }], jobs: [{ id: job.id }] });
+  assert.deepEqual(executed, [message.id, job.id]);
+  assert.equal(app.store.getMessage(message.id).status, "acknowledged");
+  assert.equal(app.store.getJob(job.id).status, "completed");
+  assert.deepEqual(errors, []);
+});
+
 test("heartbeat recovers cached replies after ambiguous acknowledgements", { timeout: 10_000 }, async (t) => {
   for (const committed of [false, true]) {
     await t.test(committed ? "response lost after commit" : "request lost before commit", async (t) => {
