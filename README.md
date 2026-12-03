@@ -285,6 +285,8 @@ The backup directory must support hard links. The script publishes the verified 
 
 Backup recovery removes abandoned snapshot partials and their SQLite rollback journals under the SQLite lock. Retention always keeps the snapshot just verified, including when the system clock moves backward. Cleanup and retention preserve the source database through symlinks and hard links. A backup destination that points to the source is rejected. Only backup scripts using the SQLite lock participate in writer exclusion; older PID-file-only scripts do not coordinate with current writers.
 
+Cleanup and retention recheck each selected file's identity before removing it. Retention changes permissions through an open file descriptor. If a prior backup selected for retention disappears, changes identity, or cannot be opened, the run keeps the new snapshot and skips further pruning.
+
 Backup rejects WAL databases with multiple hard links and keeps previous snapshots. SQLite looks up the WAL by pathname, so opening the wrong hard link can omit committed writes.
 
 Backups build and verify the SQLite snapshot in private temporary storage, then copy and flush it in the destination before pruning older copies. The process holds the destination directory while publishing, so a directory replacement cannot redirect publication or pruning. On macOS and Linux it also flushes the backup directory after publishing the new file.

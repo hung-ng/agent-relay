@@ -404,6 +404,51 @@ test("cancelling an untargeted job notifies its claimant", async (t) => {
   ]);
 });
 
+test("scheduled recovery notifies the former claimant of an untargeted job", async (t) => {
+  for (const cause of ["expired registration", "missing registration"]) await t.test(cause, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 9, 23) });
+    const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+    t.after(() => app.close());
+    for (const id of ["worker", "other"]) app.store.registerAgent({ id, hostId: "host" });
+    for (const [id, owner, maxAttempts] of [["exhausted", "worker", 1], ["retry", "worker", 2], ["live", "other", 1]]) {
+      app.store.createJob({ id, kind: "network.probe", requestedBy: "operator", maxAttempts });
+      const claim = await jsonRequest(app, "POST", `/v1/jobs/${id}/claim`, { agent_id: owner, claim_token_version: 1 }, { "x-agent-id": owner });
+      assert.equal(claim.response.status, 200);
+    }
+    const subscribe = (id, compact) => {
+      const frames = [];
+      const request = Object.assign(new EventEmitter(), requestFor("GET", `/v1/events?agent_id=${id}&compact=${compact ? 1 : 0}`, undefined, { "x-agent-id": id }));
+      const response = Object.assign(new EventEmitter(), {
+        writeHead(status) { assert.equal(status, 200); },
+        write(frame) { if (frame.startsWith("event: job.")) frames.push(frame); },
+        end() { this.emit("close"); }
+      });
+      app.server.emit("request", request, response);
+      return frames;
+    };
+    const claimant = subscribe("worker", true);
+    const operator = subscribe("operator", false);
+    const other = subscribe("other", false);
+    if (cause === "missing registration") app.store.db.prepare("DELETE FROM agents WHERE id = ?").run("worker");
+    else app.store.db.prepare("UPDATE agents SET last_seen = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", "worker");
+    t.mock.timers.tick(15_000);
+
+    assert.equal(app.store.getJob("exhausted").status, "failed");
+    assert.equal(app.store.getJob("retry").status, "queued");
+    assert.equal(app.store.getJob("live").status, "running");
+    assert.deepEqual(claimant.slice().sort(), [
+      'event: job.created\ndata: {"id":"retry","target_agent":null,"status":"queued","attempts":1,"retry_agent":"worker"}\n\n',
+      'event: job.failed\ndata: {"id":"exhausted","target_agent":null,"status":"failed","attempts":1}\n\n'
+    ]);
+    const failed = operator.find((frame) => frame.startsWith("event: job.failed\n"));
+    assert.deepEqual(JSON.parse(failed.split("\n")[1].slice("data: ".length)), app.store.getJob("exhausted"));
+    assert.deepEqual(other, []);
+    t.mock.timers.tick(15_000);
+    assert.equal(claimant.length, 2);
+    assert.equal(operator.length, 2);
+  });
+});
+
 test("coordinator accepts both rotation credentials and rejects the previous one after revocation", async (t) => {
   const overlapping = createServer({ dbPath: ":memory:", token: "new-token", previousToken: "old-token" });
   const revoked = createServer({ dbPath: ":memory:", token: "new-token", previousToken: "" });

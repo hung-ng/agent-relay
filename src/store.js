@@ -331,27 +331,44 @@ export class Store {
     ).run(staleAgentCutoff(maxAgeMs)).changes;
   }
 
-  refreshStaleJobs({ waitForLock = true } = {}) {
+  refreshStaleJobs({ waitForLock = true, notify = false } = {}) {
     const timeout = waitForLock ? 0 : this.db.prepare("PRAGMA busy_timeout").get().timeout;
+    const previousClaimants = notify && this.onRecoveredJob ? new Map() : null;
+    let recovered;
     if (timeout) this.db.exec("PRAGMA busy_timeout = 0");
     try {
       this.markStale();
-      return this.requeueStaleJobs();
+      recovered = previousClaimants
+        ? this.#withWriteTransaction(() => this.#requeueJobs(now(), undefined, previousClaimants))
+        : this.requeueStaleJobs();
     } finally {
       if (timeout) this.db.exec(`PRAGMA busy_timeout = ${timeout}`);
     }
+    if (previousClaimants) {
+      for (const job of recovered) this.onRecoveredJob(job, previousClaimants.get(job.id));
+    }
+    return recovered;
   }
 
   requeueStaleJobs() {
     return this.#requeueJobs(now());
   }
 
-  #requeueJobs(timestamp, agentId) {
+  #requeueJobs(timestamp, agentId, previousClaimants) {
     const owner = "COALESCE(jobs.claimed_by, jobs.target_agent)";
     const expiredOwner = agentId === undefined
       ? `${owner} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agents WHERE id = ${owner} AND status <> 'offline')`
       : `${owner} = ?`;
-    const parameters = agentId === undefined ? [timestamp] : [timestamp, agentId];
+    const ownerParameters = agentId === undefined ? [] : [agentId];
+    if (previousClaimants) {
+      // The update clears the claimant. Capture any additional event recipient under the same write lock.
+      const claimants = this.db.prepare(`
+        SELECT id, claimed_by FROM jobs
+        WHERE status = 'running' AND ${expiredOwner} AND claimed_by IS NOT target_agent
+          AND relay_addressable_agent_id(claimed_by, CAST(claimed_by AS BLOB)) AND ${ADDRESSABLE_JOB_ID}
+      `).all(...ownerParameters);
+      for (const { id, claimed_by: claimant } of claimants) previousClaimants.set(id, claimant);
+    }
     const rows = this.db.prepare(`
       UPDATE jobs
       SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
@@ -363,7 +380,7 @@ export class Store {
       RETURNING *, CAST(created_at AS TEXT) AS recovery_order,
         (${ADDRESSABLE_JOB_ID} AND ${readableTextSql("payload")}
           AND (result IS NULL OR ${readableTextSql("result")})) AS publishable
-    `).all(...parameters).filter((row) => row.publishable);
+    `).all(timestamp, ...ownerParameters).filter((row) => row.publishable);
     const jobs = [];
     rows.sort((left, right) => left.recovery_order.localeCompare(right.recovery_order));
     for (const row of rows) {

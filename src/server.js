@@ -21,9 +21,6 @@ export function createServer({
   fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true, mode: 0o700 });
   const store = new Store(dbPath, { onRecoveredJob: publishJobEvent });
   const subscribers = new Map();
-  const refreshStaleWork = (options) => {
-    for (const job of store.refreshStaleJobs(options)) publishJobEvent(job);
-  };
   let closed = false;
 
   const publish = (agentId, event, data) => {
@@ -210,14 +207,14 @@ export function createServer({
   });
 
   try {
-    refreshStaleWork();
+    store.refreshStaleJobs();
   } catch (error) {
     store.close();
     throw error;
   }
   const staleTimer = setInterval(() => {
     try {
-      refreshStaleWork({ waitForLock: false });
+      store.refreshStaleJobs({ waitForLock: false, notify: true });
     } catch (error) {
       if (error?.code !== "ERR_SQLITE_ERROR") throw error;
       // Extended SQLite result codes put the primary code in the low byte.

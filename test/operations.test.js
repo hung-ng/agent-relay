@@ -759,6 +759,149 @@ test("a backup cleans abandoned partial snapshot journals", async (t) => {
   for (const name of unrelated) assert.equal(await readFile(path.join(backupDir, name), "utf8"), name);
 });
 
+test("backup cleanup preserves files swapped into a candidate path", async (t) => {
+  for (const [name, suffix, retention] of [
+    ["abandoned partial", ".partial", 1], ["abandoned journal", ".partial-journal", 1],
+    ["pruned backup", "", 1], ["retained backup", "", 2]
+  ]) await t.test(name, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-candidate-replaced-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const dbPath = path.join(root, "relay.db");
+    const backupDir = path.join(root, "backups");
+    new Store(dbPath).close();
+    await mkdir(backupDir);
+    const filename = `agent-relay-20261020T120000000Z.db${suffix}`;
+    const candidate = path.join(backupDir, filename);
+    const moved = path.join(root, "original");
+    const replacement = path.join(root, "replacement");
+    await writeFile(candidate, "original");
+    await writeFile(replacement, "replacement");
+    await chmod(replacement, 0o644);
+    const originalReplacement = await stat(replacement, { bigint: true });
+
+    const result = await backupWithPreload({
+      dbPath, backupDir, retention, clock: () => new Date("2026-10-22T12:00:00.000Z")
+    }, `
+      let replaced = false;
+      for (const method of ['stat', 'lstat']) {
+        const inspect = fs[method];
+        fs[method] = async (filename, ...args) => {
+          const result = await inspect(filename, ...args);
+          if (!replaced && filename === ${JSON.stringify(filename)}) {
+            replaced = true;
+            await fs.rename(filename, ${JSON.stringify(moved)});
+            if (${retention === 2}) await fs.symlink(${JSON.stringify(replacement)}, filename);
+            else await fs.rename(${JSON.stringify(replacement)}, filename);
+          }
+          return result;
+        };
+      }
+    `);
+
+    assert.equal(result.integrity, "ok");
+    assert.equal(result.removed.includes(filename), false);
+    assert.equal(await readFile(moved, "utf8"), "original");
+    assert.equal(await readFile(candidate, "utf8"), "replacement");
+    const current = await stat(candidate, { bigint: true });
+    assert.equal(current.ino, originalReplacement.ino);
+    assert.equal(current.mode & 0o777n, 0o644n);
+  });
+});
+
+test("retention keeps the next snapshot when it cannot verify its selected predecessor", async (t) => {
+  for (const change of ["disappears during chmod", "becomes a symlink during chmod", "disappears before pruning", "cannot be opened"]) {
+    await t.test(change, async (t) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-retained-backup-changed-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const dbPath = path.join(root, "relay.db");
+      const backupDir = path.join(root, "backups");
+      new Store(dbPath).close();
+      const options = { dbPath, backupDir, retention: 2 };
+      const older = await backupDatabase({ ...options, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+      const retained = await backupDatabase({ ...options, clock: () => new Date("2026-10-21T12:00:00.000Z") });
+      const olderContents = await readFile(older.path);
+      const replacement = path.join(root, "replacement");
+      const moved = path.join(root, "moved");
+      await writeFile(replacement, "replacement");
+      await chmod(replacement, 0o644);
+      await chmod(retained.path, 0o644);
+
+      const result = await backupWithPreload({ ...options, clock: () => new Date("2026-10-22T12:00:00.000Z") }, `
+        const target = ${JSON.stringify(path.basename(retained.path))};
+        let checkedPermissions = false;
+        let moved = false;
+        const swap = async () => {
+          if (moved) return;
+          await fs.rename(target, ${JSON.stringify(moved)});
+          if (${change === "becomes a symlink during chmod"}) await fs.symlink(${JSON.stringify(replacement)}, target);
+          moved = true;
+        };
+        const onChmod = async () => {
+          checkedPermissions = true;
+          if (${change !== "disappears before pruning"}) await swap();
+        };
+        const chmod = fs.chmod;
+        fs.chmod = async (filename, mode) => {
+          if (filename === target) await onChmod();
+          return chmod(filename, mode);
+        };
+        const open = fs.open;
+        fs.open = async (filename, ...args) => {
+          if (${change === "cannot be opened"} && filename === target) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          const handle = await open(filename, ...args);
+          if (filename === target) {
+            const chmod = handle.chmod.bind(handle);
+            handle.chmod = async (mode) => {
+              await onChmod();
+              return chmod(mode);
+            };
+          }
+          return handle;
+        };
+        const lstat = fs.lstat;
+        fs.lstat = async (filename, ...args) => {
+          if (${change === "disappears before pruning"} && checkedPermissions && filename === "agent-relay-20261022T120000000Z.db") await swap();
+          return lstat(filename, ...args);
+        };
+      `);
+
+      assert.equal(result.integrity, "ok");
+      assert.deepEqual(result.removed, []);
+      assert.deepEqual(await readFile(older.path), olderContents);
+      assert.ok((await stat(change === "cannot be opened" ? retained.path : moved)).isFile());
+      assert.equal((await stat(replacement)).mode & 0o777, 0o644);
+    });
+  }
+});
+
+test("retention checks the source again before changing snapshot permissions", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-retained-backup-source-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  new Store(dbPath).close();
+  const options = { dbPath, backupDir, retention: 2 };
+  const previous = await backupDatabase({ ...options, clock: () => new Date("2026-10-21T12:00:00.000Z") });
+  await chmod(previous.path, 0o644);
+
+  await assert.rejects(backupWithPreload({ ...options, clock: () => new Date("2026-10-22T12:00:00.000Z") }, `
+    const lstat = fs.lstat;
+    let replaced = false;
+    fs.lstat = async (filename, ...args) => {
+      const result = await lstat(filename, ...args);
+      if (!replaced && filename === ${JSON.stringify(path.basename(previous.path))}) {
+        replaced = true;
+        await fs.rename(${JSON.stringify(dbPath)}, ${JSON.stringify(`${dbPath}.old`)});
+        await fs.symlink(${JSON.stringify(previous.path)}, ${JSON.stringify(dbPath)});
+      }
+      return result;
+    };
+  `), /source database was replaced during backup/);
+
+  assert.equal((await stat(dbPath)).ino, (await stat(previous.path)).ino);
+  assert.equal((await stat(previous.path)).mode & 0o777, 0o644);
+});
+
 test("retention preserves the fresh backup when the clock moves backward", async (t) => {
   for (const retention of [1, 2]) await t.test(`retention ${retention}`, async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-rollback-"));

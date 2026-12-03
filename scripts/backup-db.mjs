@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { execFile, fork } from "node:child_process";
-import { createReadStream } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, unlink } from "node:fs/promises";
 import { preparePrivateLockFile, sqliteFilename } from "../src/files.js";
 
 const execFileAsync = promisify(execFile);
@@ -129,7 +129,7 @@ async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, staging
     // A writer could change journal mode after the source was opened.
     await checkSourceForBackup(dbPath, sourceIdentity);
     await checkDestination();
-    if (!await stillOwnsPartial(ownedPartial)) throw new Error("backup partial was replaced during backup");
+    if (!await matchesRegularFile(partialPath, ownedPartial.identity)) throw new Error("backup partial was replaced during backup");
     try {
       // Publish the verified file only if the final name is still free.
       await link(partialPath, backupPath);
@@ -149,7 +149,7 @@ async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, staging
     if (process.platform === "darwin" || process.platform === "linux") await syncPath(".", "r");
     // Keep the partial linked until retention finishes so the verified inode cannot be reused.
     const removed = await pruneBackups(keep, backupPath, dbPath, sourceIdentity, checkPublished);
-    if (!await stillOwnsPartial(ownedPartial)) throw new Error("backup partial was replaced during backup");
+    if (!await matchesRegularFile(partialPath, ownedPartial.identity)) throw new Error("backup partial was replaced during backup");
     await unlink(partialPath);
     ownedPartial = null;
     await checkPublished();
@@ -160,7 +160,7 @@ async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, staging
     } finally {
       try {
         if (ownedPartial) {
-          await stillOwnsPartial(ownedPartial).then((owned) => owned && unlink(ownedPartial.path)).catch(() => {});
+          await unlinkMatchingFile(ownedPartial.path, ownedPartial.identity).catch(() => {});
         }
         if (stagingDirectory) await rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
       } finally { release?.(); }
@@ -203,9 +203,43 @@ async function checkBackupDirectory(directory, expected) {
   if (!identity || !sameFile(identity, expected)) throw new Error("backup directory was replaced during backup");
 }
 
-async function stillOwnsPartial({ path: filename, identity }) {
+async function matchesRegularFile(filename, identity) {
   const entry = await statIfExists(lstat, filename);
   return entry?.isFile() && sameFile(entry, identity);
+}
+
+async function unlinkMatchingFile(filename, identity) {
+  if (!await matchesRegularFile(filename, identity)) return false;
+  try {
+    await unlink(filename);
+    return true;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return false;
+  }
+}
+
+async function restrictSnapshotPermissions(filename, identity, dbPath, sourceIdentity) {
+  const flags = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  let snapshot;
+  try {
+    snapshot = await open(filename, flags | constants.O_RDONLY).catch((error) => {
+      if (error.code !== "EACCES" && error.code !== "EPERM") throw error;
+      return open(filename, flags | constants.O_WRONLY);
+    });
+  } catch (error) {
+    if (["ENOENT", "ELOOP", "EISDIR", "EACCES", "EPERM"].includes(error.code)) return false;
+    throw error;
+  }
+  try {
+    const actual = await snapshot.stat({ bigint: true });
+    if (!actual.isFile() || !sameFile(actual, identity)) return false;
+    await readSourceIdentity(dbPath, sourceIdentity);
+    if ((actual.mode & 0o7777n) !== 0o600n) await snapshot.chmod(0o600);
+  } finally {
+    await snapshot.close();
+  }
+  return matchesRegularFile(filename, identity);
 }
 
 async function syncPath(filename, flags) {
@@ -296,15 +330,15 @@ async function cleanPartialBackups(dbPath, sourceIdentity, checkDestination) {
     if (!partialName.endsWith(PARTIAL_SUFFIX)) continue;
     if (!BACKUP_FILENAME.test(partialName.slice(0, -PARTIAL_SUFFIX.length))) continue;
     const filename = entry.name;
-    const candidate = await stat(filename, { bigint: true });
-    if (sameFile(candidate, sourceIdentity)) continue;
+    const candidate = await statIfExists(lstat, filename);
+    if (!candidate?.isFile() || sameFile(candidate, sourceIdentity)) continue;
     if (isJournal) {
       const partial = await statIfExists(stat, partialName);
       if (partial && sameFile(partial, sourceIdentity)) continue;
     }
     await readSourceIdentity(dbPath, sourceIdentity);
     await checkDestination();
-    await unlink(filename);
+    await unlinkMatchingFile(filename, candidate);
   }
 }
 
@@ -328,24 +362,26 @@ function verifyIntegrity(filename, sourceHasSchema) {
 
 async function pruneBackups(retention, currentBackup, dbPath, sourceIdentity, checkPublished) {
   await readSourceIdentity(dbPath, sourceIdentity);
-  const names = [];
+  const snapshots = [];
   for (const entry of await readdir(".", { withFileTypes: true })) {
     if (!entry.isFile() || !BACKUP_FILENAME.test(entry.name) || entry.name === currentBackup) continue;
-    const candidate = await stat(entry.name, { bigint: true });
-    if (!sameFile(candidate, sourceIdentity)) names.push(entry.name);
+    const identity = await statIfExists(lstat, entry.name);
+    if (identity?.isFile() && !sameFile(identity, sourceIdentity)) snapshots.push({ name: entry.name, identity });
   }
-  names.sort().reverse();
-  names.unshift(currentBackup);
+  snapshots.sort((left, right) => right.name.localeCompare(left.name));
+  const keepPrevious = retention - 1;
+  const keepers = snapshots.slice(0, keepPrevious);
   const removed = [];
-  for (const name of names.slice(1, retention)) {
+  for (const { name, identity } of keepers) {
     await checkPublished();
-    await chmod(name, 0o600);
+    if (!await restrictSnapshotPermissions(name, identity, dbPath, sourceIdentity)) return removed;
   }
-  for (const name of names.slice(retention)) {
+  for (const { name, identity } of snapshots.slice(keepPrevious)) {
     await readSourceIdentity(dbPath, sourceIdentity);
     await checkPublished();
-    await unlink(name);
-    removed.push(name);
+    const present = await Promise.all(keepers.map((keeper) => matchesRegularFile(keeper.name, keeper.identity)));
+    if (!present.every(Boolean)) break;
+    if (await unlinkMatchingFile(name, identity)) removed.push(name);
   }
   return removed;
 }
