@@ -187,6 +187,12 @@ test("HTTP workers retry, cancel a running task, and continue queued work serial
   let active = 0;
   let maxActive = 0;
   let cancelled = false;
+  let cancellationEvent;
+  const handleEvent = worker.handleEvent.bind(worker);
+  worker.handleEvent = (event) => {
+    if (event.event === "job.cancelled") cancellationEvent = event.data;
+    handleEvent(event);
+  };
   worker.runAgentTask = async ({ prompt }, { signal }) => {
     active += 1;
     maxActive = Math.max(maxActive, active);
@@ -215,7 +221,65 @@ test("HTTP workers retry, cancel a running task, and continue queued work serial
   assert.equal(cancelled, true);
   assert.equal(maxActive, 1);
   assert.equal(app.store.getJob(slow.id).status, "cancelled");
+  assert.deepEqual(cancellationEvent, { id: slow.id, target_agent: "worker", status: "cancelled", attempts: 1 });
   assert.deepEqual(errors, []);
+});
+
+test("compact SSE delivers terminal events for jobs with large prompts and results", { timeout: 10_000 }, async (t) => {
+  const { serverUrl, request } = await startRelay(t, { worker: false });
+  const actor = { "x-agent-id": "worker" };
+  await request("/v1/agents/register", { method: "POST", body: {
+    id: "worker", host_id: "host", kind: "codex", capabilities: ["agent.task"]
+  } });
+  const openEvents = async (query) => {
+    const response = await fetch(`${serverUrl}/v1/events?agent_id=worker${query}`, {
+      headers: { authorization: "Bearer integration-token", ...actor }, signal: AbortSignal.timeout(5000)
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    return async () => {
+      while (!buffer.includes("\n\n")) {
+        const { done, value } = await reader.read();
+        assert.equal(done, false, "event stream closed");
+        buffer += decoder.decode(value, { stream: true });
+      }
+      const end = buffer.indexOf("\n\n");
+      const [event, data] = buffer.slice(0, end).split("\n");
+      buffer = buffer.slice(end + 2);
+      return { event: event.slice("event: ".length), data: JSON.parse(data.slice("data: ".length)) };
+    };
+  };
+  const nextFullEvent = await openEvents("");
+  const nextCompactEvent = await openEvents("&compact=1");
+  const ready = { event: "ready", data: { agent_id: "worker" } };
+  assert.deepEqual(await nextFullEvent(), ready);
+  assert.deepEqual(await nextCompactEvent(), ready);
+
+  const payload = { prompt: "" };
+  const creation = { id: "large", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload };
+  payload.prompt = "p".repeat(MAX_JSON_BYTES - Buffer.byteLength(JSON.stringify(creation)));
+  const { job } = await request("/v1/jobs", { method: "POST", body: creation });
+  assert.deepEqual(await nextFullEvent(), { event: "job.created", data: job });
+  const compactCreation = await nextCompactEvent();
+  const { job: claimed } = await request("/v1/jobs/large/claim", {
+    method: "POST", headers: actor, body: { agent_id: "worker", claim_token_version: 1 }
+  });
+  const result = { stdout: "" };
+  const completion = { claim_token: claimed.claim_token, result };
+  result.stdout = "r".repeat(MAX_JSON_BYTES - Buffer.byteLength(JSON.stringify(completion)));
+  const { job: completed } = await request("/v1/jobs/large/complete", { method: "POST", headers: actor, body: completion });
+  assert.ok(Buffer.byteLength(JSON.stringify(completed)) > 2 * MAX_JSON_BYTES);
+  assert.deepEqual(await nextCompactEvent(), {
+    event: "job.completed", data: { id: "large", target_agent: "worker", status: "completed", attempts: 1 }
+  });
+  assert.deepEqual(compactCreation, {
+    event: "job.created", data: { id: "large", target_agent: "worker", status: "queued", attempts: 0 }
+  });
+
+  await request("/v1/messages", { method: "POST", body: { id: "next", sender: "operator", recipient: "worker", body: "next" } });
+  assert.deepEqual(await nextCompactEvent(), { event: "message.created", data: { id: "next", recipient: "worker" } });
 });
 
 test("heartbeat restores registration and drains work beyond a pending batch", { timeout: 10_000 }, async (t) => {

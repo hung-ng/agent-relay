@@ -19,14 +19,16 @@ export async function backupDatabase({
   await mkdir(backupDir, { recursive: true, mode: 0o700 });
   const backupPath = path.join(backupDir, `agent-relay-${stamp}.db`);
   const partialPath = `${backupPath}${PARTIAL_SUFFIX}`;
-  let source = new DatabaseSync(dbPath, { readOnly: true });
+  const sourceIdentity = await readSourceIdentity(dbPath);
+  let source;
   let release;
   let ownsPartial = false;
   try {
     release = await acquireMutex(path.join(backupDir, ".backup-lock.sqlite"));
-    const sourceIdentity = await stat(dbPath, { bigint: true });
+    await readSourceIdentity(dbPath, sourceIdentity);
+    source = new DatabaseSync(dbPath, { readOnly: true });
     source.exec("PRAGMA busy_timeout = 5000;");
-    if (sourceIdentity.size === 0n || source.prepare("PRAGMA page_count").get().page_count === 0) {
+    if (source.prepare("PRAGMA page_count").get().page_count === 0) {
       throw new Error("source database file is empty");
     }
     const sourceHasSchema = hasSchema(source);
@@ -45,6 +47,7 @@ export async function backupDatabase({
     const integrity = verifyIntegrity(partialPath, sourceHasSchema);
     if (integrity !== "ok") throw new Error(`backup integrity check failed: ${integrity}`);
     await chmod(partialPath, 0o600);
+    await readSourceIdentity(dbPath, sourceIdentity);
     await rename(partialPath, backupPath);
 
     const removed = await pruneBackups(backupDir, keep, path.basename(backupPath), sourceIdentity);
@@ -58,6 +61,16 @@ export async function backupDatabase({
       } finally { release?.(); }
     }
   }
+}
+
+async function readSourceIdentity(filename, expected) {
+  const identity = await stat(filename, { bigint: true }).catch((error) => {
+    if (error.code === "ENOENT") throw new Error("unable to open database: source file does not exist", { cause: error });
+    throw error;
+  });
+  if (expected && !sameFile(identity, expected)) throw new Error("source database was replaced during backup");
+  if (identity.size === 0n) throw new Error("source database file is empty");
+  return identity;
 }
 
 async function acquireMutex(filename) {

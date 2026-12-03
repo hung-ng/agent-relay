@@ -28,10 +28,16 @@ export function createServer({
   let closed = false;
 
   const publish = (agentId, event, data) => {
-    const listeners = subscribers.get(agentId) ?? new Set();
-    for (const response of listeners) {
+    const listeners = subscribers.get(agentId);
+    if (!listeners) return;
+    let fullFrame;
+    let compactFrame;
+    for (const [response, compact] of listeners) {
       try {
-        if (!writeEvent(response, `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)) {
+        const frame = compact
+          ? (compactFrame ??= eventFrame(event, compactEventData(event, data)))
+          : (fullFrame ??= eventFrame(event, data));
+        if (!writeEvent(response, frame)) {
           listeners.delete(response);
         }
       } catch {
@@ -65,7 +71,8 @@ export function createServer({
         const actor = agentIdentity(request);
         if (!actor) return sendJson(response, 401, { error: "x-agent-id is required" });
         if (actor !== agentId) return sendJson(response, 403, { error: "agent identity does not match agent_id" });
-        return openEvents(agentId, request, response);
+        const compact = url.searchParams.get("compact") === "1";
+        return openEvents(agentId, request, response, { compact });
       }
       if (url.pathname === "/v1/agents" && request.method === "GET") {
         return sendJson(response, 200, { agents: store.listAgents() });
@@ -224,7 +231,7 @@ export function createServer({
     if (closed) return;
     closed = true;
     for (const listeners of subscribers.values()) {
-      for (const response of listeners) {
+      for (const response of listeners.keys()) {
         try { response.end(); } catch { /* The peer already closed the stream. */ }
       }
     }
@@ -240,7 +247,7 @@ export function createServer({
     for (const agentId of new Set([job.target_agent, job.requested_by].filter(Boolean))) publish(agentId, event, job);
   }
 
-  function openEvents(agentId, request, response) {
+  function openEvents(agentId, request, response, { compact }) {
     if (!agentId) return sendJson(response, 400, { error: "agent_id is required" });
     response.writeHead(200, {
       "content-type": "text/event-stream",
@@ -248,9 +255,9 @@ export function createServer({
       "x-accel-buffering": "no",
       connection: "keep-alive",
     });
-    if (!writeEvent(response, `event: ready\ndata: ${JSON.stringify({ agent_id: agentId })}\n\n`)) return;
-    if (!subscribers.has(agentId)) subscribers.set(agentId, new Set());
-    subscribers.get(agentId).add(response);
+    if (!writeEvent(response, eventFrame("ready", { agent_id: agentId }))) return;
+    if (!subscribers.has(agentId)) subscribers.set(agentId, new Map());
+    subscribers.get(agentId).set(response, compact);
     let keepAlive;
     const cleanup = () => {
       clearInterval(keepAlive);
@@ -267,6 +274,17 @@ export function createServer({
     request.on("close", cleanup);
     response.on("close", cleanup);
   }
+}
+
+function eventFrame(event, data) {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function compactEventData(event, data) {
+  const { id, recipient, target_agent, status, attempts } = data;
+  if (event === "message.created") return { id, recipient };
+  if (event.startsWith("job.")) return { id, target_agent, status, attempts };
+  return data;
 }
 
 function writeEvent(response, chunk) {

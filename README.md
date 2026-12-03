@@ -97,6 +97,8 @@ When a `message`, `request`, or `task` is sent to a Claude or Codex worker, the 
 
 Workers replay unfinished messages and jobs whenever they connect or reconnect. A message stays replayable until it is acknowledged. A job stays replayable while it is queued or running for that worker, so a disconnect does not lose work that is already in the SQLite store.
 
+Workers request compact live events with `compact=1` on `/v1/events`. Those events carry record IDs and routing fields. Clients that omit the parameter receive full records in their events.
+
 Each worker executes one item at a time while continuing to read events. Every 15 seconds it sends a heartbeat and starts a recovery pass if the previous pass has finished. Heartbeat requests time out after ten seconds, allowing the next scheduled request to retry before the coordinator's 45-second stale threshold. Recovery checks active claims and lists IDs for up to 200 pending messages and 200 jobs. The worker fetches each full record when it delivers a message or claims a job. Slow recovery reads do not delay heartbeat requests. A failed pending read leaves the live event stream open, and later recovery passes retry it. This recovers missed wakeups and drains backlogs larger than one batch. Workers register again after reconnecting or when a heartbeat reports that their registration is missing.
 
 Workers send their identity in the `X-Agent-Id` header. The server checks that header when a worker reads pending work, delivers or acknowledges a message, claims a job, sends a job result, or heartbeats. When `AGENT_RELAY_TOKEN` is set, workers also send the matching bearer token.

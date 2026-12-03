@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { truncateSync } from "node:fs";
+import { renameSync, truncateSync } from "node:fs";
 import { access, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -125,6 +125,53 @@ test("a source truncated during backup cannot displace the last copy", async (t)
   const snapshot = new DatabaseSync(initial.path, { readOnly: true });
   try { assert.equal(snapshot.prepare("SELECT id FROM agents").get().id, "worker"); }
   finally { snapshot.close(); }
+});
+
+test("truncating a schema-free database during backup preserves the last copy", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-empty-schema-backup-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  const database = new DatabaseSync(dbPath);
+  database.exec("PRAGMA user_version = 1");
+  database.close();
+  const initial = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+  const originalExec = DatabaseSync.prototype.exec;
+  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    if (sql.startsWith("VACUUM INTO ")) truncateSync(dbPath);
+    return originalExec.call(this, sql);
+  });
+
+  await assert.rejects(backupDatabase({
+    dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+  }), /source database file is empty/);
+  assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".db")), [path.basename(initial.path)]);
+});
+
+test("a replaced source path cannot cause retention to unlink the original source", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-replaced-backup-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  await mkdir(backupDir);
+  const original = path.join(backupDir, "agent-relay-20261019T120000000Z.db");
+  const replacement = path.join(root, "restored.db");
+  for (const filename of [original, replacement]) new Store(filename).close();
+  await link(original, dbPath);
+  const before = await readFile(original);
+  const initial = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+  const originalExec = DatabaseSync.prototype.exec;
+  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    if (sql.includes("BEGIN EXCLUSIVE")) renameSync(replacement, dbPath);
+    return originalExec.call(this, sql);
+  });
+
+  await assert.rejects(backupDatabase({
+    dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+  }), /source database was replaced during backup/);
+  assert.deepEqual(await readFile(original), before);
+  assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".db")).sort(),
+    [path.basename(original), path.basename(initial.path)].sort());
 });
 
 test("recovers a backup lock left by a dead process", async () => {

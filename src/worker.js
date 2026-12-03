@@ -139,7 +139,7 @@ export class Worker {
         await this.register();
         connectController = new AbortController();
         connectTimer = setTimeout(() => connectController.abort(), EVENT_CONNECT_TIMEOUT_MS);
-        response = await fetch(`${this.serverUrl}/v1/events?agent_id=${encodeURIComponent(this.agentId)}`, {
+        response = await fetch(`${this.serverUrl}/v1/events?agent_id=${encodeURIComponent(this.agentId)}&compact=1`, {
           headers: this.headers(),
           signal: AbortSignal.any([this.abortController.signal, connectController.signal])
         });
@@ -269,12 +269,15 @@ export class Worker {
       const route = `/v1/messages/${encodeURIComponent(id)}`;
       const delivery = await this.request(`${route}/deliver`, { method: "POST" });
       const message = delivery?.message;
-      if (message?.id !== id) throw new Error("delivery did not return the requested message");
+      if (!message || message.id !== id || message.recipient !== this.agentId) {
+        throw new Error("delivery did not return the requested message");
+      }
       if (message.status === "acknowledged") {
         this.messageReplies.delete(id);
         return;
       }
-      if (message.status !== "delivered" || typeof message.type !== "string" || !Object.hasOwn(message, "payload")) {
+      if (message.status !== "delivered" || typeof message.type !== "string"
+          || typeof message.sender !== "string" || !message.sender.trim() || !Object.hasOwn(message, "payload")) {
         throw new Error("delivery returned an incomplete message");
       }
       const body = message.payload?.body ?? JSON.stringify(message.payload);

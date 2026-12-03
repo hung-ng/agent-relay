@@ -111,7 +111,7 @@ test("agent workers skip a duplicate message after it is acknowledged", async ()
   });
   worker.request = async (path) => {
     calls.push(path);
-    return { message: { id: "message-2", status: "acknowledged" } };
+    return { message: { id: "message-2", recipient: "claude@book", status: "acknowledged" } };
   };
   worker.runAgentTask = async () => {
     throw new Error("duplicate task execution");
@@ -131,11 +131,19 @@ test("agent workers skip a duplicate message after it is acknowledged", async ()
 test("invalid delivery responses leave the message pending", async () => {
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", logger: { log() {} } });
   const routes = [];
-  for (const response of [{}, { message: { id: "other", status: "acknowledged" } }, { message: { id: "message", status: "delivered" } }]) {
+  const valid = { id: "message", status: "delivered", sender: "operator", recipient: "worker", type: "task", payload: { body: "work" } };
+  const responses = [
+    {},
+    { message: { ...valid, id: "other" } },
+    { message: { ...valid, recipient: "other" } },
+    { message: { ...valid, sender: undefined } },
+    { message: { ...valid, type: undefined } }
+  ];
+  for (const response of responses) {
     worker.request = async (route) => { routes.push(route); return response; };
     await assert.rejects(worker.handleMessage({ id: "message" }), /delivery (did not return|returned an incomplete)/);
   }
-  assert.deepEqual(routes, Array(3).fill("/v1/messages/message/deliver"));
+  assert.deepEqual(routes, Array(responses.length).fill("/v1/messages/message/deliver"));
   assert.equal(worker.activeMessages.size, 0);
 });
 
@@ -144,7 +152,7 @@ test("a failed acknowledgement resends the original reply without rerunning the 
   let executions = 0;
   let acknowledgements = 0;
   const replies = [];
-  const message = { id: "message", sender: "operator", status: "delivered", type: "request", payload: { body: "work" } };
+  const message = { id: "message", sender: "operator", recipient: "worker", status: "delivered", type: "request", payload: { body: "work" } };
   worker.request = async (route, options) => {
     if (route.endsWith("/deliver")) return { message };
     if (route.endsWith("/ack") && acknowledgements++ === 0) throw new Error("acknowledgement lost");
