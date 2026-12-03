@@ -480,6 +480,7 @@ export function runProcess(command, args, { timeoutMs, signal, input, ...spawnOp
       reject(error);
     });
     child.once("exit", () => {
+      clearTimeout(timeout);
       kill("SIGKILL");
       // Detached descendants can retain pipes after leaving this process group.
       drainTimer = setTimeout(() => {

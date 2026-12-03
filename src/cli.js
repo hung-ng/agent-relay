@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import process from "node:process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,8 +23,19 @@ export async function main(argv = process.argv.slice(2)) {
   }
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) await main();
+if (isMainModule()) await main();
+
+function isMainModule() {
+  const scriptPath = process.argv[1];
+  if (!scriptPath) return false;
+  const modulePath = fileURLToPath(import.meta.url);
+  if (path.resolve(scriptPath) === modulePath) return true;
+  try {
+    return realpathSync(scriptPath) === modulePath;
+  } catch {
+    return false;
+  }
+}
 
 async function runServer(options) {
   const port = Number(options.port ?? process.env.PORT ?? 8787);

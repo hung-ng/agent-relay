@@ -432,7 +432,7 @@ if (${JSON.stringify(mode)} === "success") {
 }
 setInterval(() => {}, 1000);`;
     settled = runProcess(process.execPath, ["-e", parent, pidFile], {
-      signal: controller.signal, timeoutMs: mode === "timeout" ? 1000 : 5000
+      signal: controller.signal, timeoutMs: mode === "timeout" ? 1000 : 900
     }).then(result => ({ result }), error => ({ error }));
     const outcome = await Promise.race([
       settled,

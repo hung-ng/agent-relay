@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { Store } from "../src/store.js";
 import { createMcpHandler } from "../src/mcp.js";
 
@@ -40,12 +41,12 @@ test("MCP negotiates its supported version and rejects unsupported transport ver
 });
 
 function responseFor() {
-  return {
+  return Object.assign(new EventEmitter(), {
     headers: {},
     setHeader(name, value) { this.headers[name] = value; },
     writeHead(status, headers = {}) { this.status = status; this.headers = { ...this.headers, ...headers }; },
     end(body = "") { this.body = body; }
-  };
+  });
 }
 
 test("MCP exposes tools and routes a message", async () => {
@@ -136,6 +137,32 @@ test("MCP array and null tool results remain valid text-only results", async (t)
     const result = JSON.parse(response.body).result;
     assert.equal(Object.hasOwn(result, "structuredContent"), false);
     assert.deepEqual(JSON.parse(result.content[0].text), expected);
+  }
+});
+
+test("MCP stops polling when the client disconnects", async (t) => {
+  for (const [name, args, storeMethod, pending] of [
+    ["wait_for_job", { job_id: "job" }, "getJob", { status: "queued" }],
+    ["wait_for_message", { agent_id: "worker" }, "getPendingMessages", []]
+  ]) {
+    await t.test(name, { timeout: 1500 }, async () => {
+      const response = responseFor();
+      let markPolled;
+      const polled = new Promise((resolve) => { markPolled = resolve; });
+      let reads = 0;
+      const store = { [storeMethod]() { reads += 1; markPolled(); return pending; } };
+      const request = requestFor({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+        name, arguments: { ...args, timeout_ms: 2000 }
+      } });
+      const handled = createMcpHandler({ store, publish() {} })(request, response);
+      await polled;
+      response.destroyed = true;
+      response.emit("close");
+      await handled;
+      assert.equal(reads, 1);
+      assert.equal(response.body, undefined);
+      assert.equal(response.listenerCount("close"), 0);
+    });
   }
 });
 
