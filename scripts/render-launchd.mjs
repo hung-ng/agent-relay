@@ -1,13 +1,17 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process";
 import path from "node:path";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, readFile, stat } from "node:fs/promises";
 import { isIP } from "node:net";
 import { domainToASCII } from "node:url";
+import { promisify } from "node:util";
 import { writePrivateFile } from "../src/files.js";
 import { normalizeRelayBaseUrl } from "../src/http.js";
 import { validateAgentId } from "../src/identifiers.js";
 import { defaultWorkerCapabilities } from "../src/routing.js";
+
+const execFileAsync = promisify(execFile);
 
 async function main() {
   const args = process.argv.slice(2);
@@ -87,6 +91,8 @@ async function main() {
   if (names.has("NODE_BIN")) {
     if (!(await stat(values.NODE_BIN)).isFile()) throw new Error("NODE_BIN must be a file");
     await access(values.NODE_BIN, constants.X_OK);
+    const runtimePath = names.has("AGENT_RELAY_PATH") ? values.AGENT_RELAY_PATH : "/usr/bin:/bin:/usr/sbin:/sbin";
+    await validateNodeRuntime(values.NODE_BIN, names.has("AGENT_RELAY_ROOT") ? root : undefined, runtimePath);
   }
 
   const directories = new Set();
@@ -103,6 +109,31 @@ async function main() {
   for (const directory of directories) await mkdir(directory, { recursive: true, mode: 0o700 });
   await writePrivateFile(outputPath, rendered);
   console.log(`wrote ${outputPath}`);
+}
+
+async function validateNodeRuntime(binary, cwd, runtimePath) {
+  const failure = "NODE_BIN must run Node.js 22.13.0 or newer with node:sqlite";
+  const probe = `
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    if (major < 22 || (major === 22 && minor < 13)) process.exit(1);
+    const { DatabaseSync } = await import("node:sqlite");
+    new DatabaseSync(":memory:").close();
+    process.stdout.write("\\nnode:sqlite ready\\n");
+  `;
+  const { stdout } = await execFileAsync(binary, ["--no-warnings", "--input-type=module", "--eval", probe], {
+    cwd,
+    env: {
+      HOME: process.env.HOME,
+      LOGNAME: process.env.LOGNAME,
+      USER: process.env.USER,
+      TMPDIR: process.env.TMPDIR,
+      PATH: runtimePath
+    },
+    timeout: 3000,
+    killSignal: "SIGKILL",
+    maxBuffer: 64 * 1024
+  }).catch(() => { throw new Error(failure); });
+  if (!stdout.split("\n").includes("node:sqlite ready")) throw new Error(failure);
 }
 
 function monitorHostname(host) {

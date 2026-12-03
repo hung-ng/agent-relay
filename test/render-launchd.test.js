@@ -302,6 +302,49 @@ test("CLI validates the working directory and executable before creating runtime
   }
 });
 
+test("CLI requires the launchd executable to run Node with SQLite", { skip: process.platform === "win32" }, async (t) => {
+  const node = `'${process.execPath.replaceAll("'", "'\\''")}'`;
+  for (const [name, command] of [
+    ["SQLite unavailable", `exec ${node} --no-experimental-sqlite "$@"`],
+    ["runtime check times out", "exec sleep 30"]
+  ]) await t.test(name, async (t) => {
+    const context = await fixture(t);
+    const executable = path.join(context.temporary, "node-wrapper");
+    await writeFile(executable, `#!/bin/sh\n${command}\n`, { mode: 0o700 });
+    await mkdir(path.dirname(context.output));
+    await writeFile(context.output, previousPlist, { mode: 0o644 });
+    const result = render(context, "backup", { NODE_BIN: executable });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /NODE_BIN must run Node\.js 22\.13\.0 or newer with node:sqlite/);
+    assert.equal(await readFile(context.output, "utf8"), previousPlist);
+    assert.equal(await mode(context.output), 0o644);
+    assert.deepEqual(await readdir(context.root), []);
+  });
+});
+
+test("CLI preserves a compatible Node wrapper and probes it without relay credentials", { skip: process.platform === "win32" }, async (t) => {
+  const context = await fixture(t);
+  const executable = path.join(context.temporary, "node-wrapper");
+  const node = `'${process.execPath.replaceAll("'", "'\\''")}'`;
+  await writeFile(executable, `#!/bin/sh
+printf '%s%s\n' "\${AGENT_RELAY_TOKEN+x}" "\${AGENT_RELAY_PREVIOUS_TOKEN+x}" > probe-ran
+printf 'setting up wrapper\n'
+exec ${node} "$@"
+`, { mode: 0o700 });
+  const result = render(context, "server", {
+    NODE_BIN: executable, AGENT_RELAY_TOKEN: "fixture-token", AGENT_RELAY_PREVIOUS_TOKEN: "fixture-previous"
+  });
+  succeeded(result);
+  assert.equal(result.stdout, `wrote ${context.output}\n`);
+  const content = await readFile(context.output, "utf8");
+  assert.ok(content.includes(`<string>${executable}</string>`));
+  assert.ok(content.includes("<string>fixture-token</string>"));
+  assert.ok(content.includes("<string>fixture-previous</string>"));
+  assert.equal(await readFile(path.join(context.root, "probe-ran"), "utf8"), "\n");
+  lintPlist(t, context.output);
+});
+
 test("CLI preserves an installed plist when the temporary write fails", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async (t) => {
   const context = await fixture(t);
   const directory = path.dirname(context.output);

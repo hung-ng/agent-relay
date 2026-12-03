@@ -352,13 +352,16 @@ export class Store {
 
   getPendingMessages(recipient, limit = 50) {
     validateAgentId(recipient, "recipient");
-    const rows = this.db.prepare(`
+    const pendingQueries = ["queued", "delivered"].map((status) => `
       SELECT * FROM messages
-      WHERE recipient = ? AND status = 'queued' AND ${ADDRESSABLE_MESSAGE_ID}
+      WHERE recipient = :recipient AND status = '${status}' AND ${ADDRESSABLE_MESSAGE_ID}
         AND ${readableJsonSql("payload")}
+    `);
+    const rows = this.db.prepare(`
+      ${pendingQueries.join("UNION ALL")}
       ORDER BY created_at ASC
-      LIMIT ?
-    `).all(recipient, normalizeLimit(limit));
+      LIMIT :limit
+    `).all({ recipient, limit: normalizeLimit(limit) });
     return rows.map((row) => this.#message(row));
   }
 

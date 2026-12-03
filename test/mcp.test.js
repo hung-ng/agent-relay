@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { Store } from "../src/store.js";
 import { createMcpHandler } from "../src/mcp.js";
+import { createServer } from "../src/server.js";
 
 function requestFor(body, headers = {}) {
   return requestForJson(JSON.stringify(body), headers);
@@ -185,6 +186,41 @@ test("MCP returns a message that arrives during the last polling interval", asyn
   const message = store.createMessage({ sender: "operator", recipient: "worker", payload: { body: "arrived" } });
   await handled;
   assert.deepEqual(JSON.parse(response.body).result.structuredContent, message);
+});
+
+test("MCP wait replays delivered messages until acknowledgement", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 23) });
+  const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+  t.after(() => app.close());
+  const [handleRequest] = app.server.listeners("request");
+  const post = async (url, body, headers) => {
+    const response = responseFor();
+    await handleRequest({ ...requestFor(body, headers), method: "POST", url }, response);
+    assert.ok(response.status === 200 || response.status === 201);
+    return JSON.parse(response.body);
+  };
+  const create = async (id) => {
+    const { message } = await post("/v1/messages", { id, sender: "operator", recipient: "worker", body: id });
+    t.mock.timers.tick(1);
+    return message;
+  };
+  const call = async (name, args) => {
+    const { result } = await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+    assert.equal(result.isError, undefined, result.content[0].text);
+    return result.structuredContent;
+  };
+  const wait = () => call("wait_for_message", { agent_id: "worker", timeout_ms: 100 });
+
+  const acknowledged = await create("older-acknowledged");
+  await call("ack_message", { message_id: acknowledged.id });
+  await create("delivered");
+  const { message: delivered } = await post("/v1/messages/delivered/deliver", {}, { "x-agent-id": "worker" });
+  assert.equal(delivered.status, "delivered");
+  const queued = await create("later-queued");
+
+  assert.deepEqual(await wait(), delivered);
+  assert.equal((await call("ack_message", { message_id: delivered.id })).status, "acknowledged");
+  assert.deepEqual(await wait(), queued);
 });
 
 test("MCP stops polling when the client disconnects", async (t) => {

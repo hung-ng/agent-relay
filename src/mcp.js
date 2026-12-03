@@ -62,7 +62,7 @@ export function mcpTools() {
     },
     {
       name: "wait_for_message",
-      description: "Wait briefly for a new message addressed to an agent.",
+      description: "Wait briefly for the oldest unacknowledged message addressed to an agent.",
       inputSchema: {
         type: "object",
         required: ["agent_id"],
