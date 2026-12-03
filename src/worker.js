@@ -72,7 +72,7 @@ export class Worker {
       } catch (error) {
         if (this.stopped) return;
         if (!isRetryableRelayError(error)) throw error;
-        const waitMs = Math.max(backoffMs, this.registrationRetryAt - Date.now());
+        const waitMs = Math.max(backoffMs, this.registrationCooldownMs);
         this.logger.error(`agent-relay retrying registration in ${waitMs} ms after ${error.message}`);
         await timers.setTimeout(waitMs, null, { signal: this.abortController.signal }).catch((error) => {
           if (!this.stopped) throw error;
@@ -93,10 +93,14 @@ export class Worker {
     ]);
   }
 
+  get registrationCooldownMs() {
+    return Math.max(0, Math.ceil(this.registrationRetryAt - performance.now()));
+  }
+
   register({ timeoutMs } = {}) {
     if (!this.registrationPromise) {
       this.registrationPromise = (async () => {
-        const remaining = this.registrationRetryAt - Date.now();
+        const remaining = this.registrationCooldownMs;
         if (remaining > 0) {
           await timers.setTimeout(remaining, null, { signal: this.abortController.signal });
         }
@@ -113,7 +117,7 @@ export class Worker {
           });
         } catch (error) {
           if (isRetryableRelayError(error) && error.retryAfterMs > 0) {
-            this.registrationRetryAt = Date.now() + Math.min(error.retryAfterMs, MAX_REGISTRATION_RETRY_AFTER_MS);
+            this.registrationRetryAt = performance.now() + Math.min(error.retryAfterMs, MAX_REGISTRATION_RETRY_AFTER_MS);
           }
           throw error;
         }
@@ -136,7 +140,7 @@ export class Worker {
           await this.request(`/v1/agents/${encodeURIComponent(this.agentId)}/heartbeat`, { method: "POST", timeoutMs: HEARTBEAT_TIMEOUT_MS });
         } catch (error) {
           if (error.status !== 404) throw error;
-          if (!this.registrationPromise && this.registrationRetryAt <= Date.now()) {
+          if (!this.registrationPromise && this.registrationCooldownMs === 0) {
             await this.register({ timeoutMs: HEARTBEAT_TIMEOUT_MS });
           }
         }
@@ -163,7 +167,7 @@ export class Worker {
 
   async reconcile() {
     const errors = [];
-    for (const [id, active] of this.jobControllers) {
+    for (const [id, active] of [...this.jobControllers]) {
       if (active.attempts === Infinity) continue;
       try {
         const { job } = await this.request(`/v1/jobs/${encodeURIComponent(id)}`);
@@ -231,7 +235,7 @@ export class Worker {
       } catch (error) {
         if (!this.stopped) {
           this.logger.error(`agent-relay connection lost: ${error.message}`);
-          const waitMs = Math.max(this.reconnectDelayMs, this.registrationRetryAt - Date.now());
+          const waitMs = Math.max(this.reconnectDelayMs, this.registrationCooldownMs);
           await timers.setTimeout(waitMs, null, { signal: this.abortController.signal }).catch(() => {});
           this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
         }

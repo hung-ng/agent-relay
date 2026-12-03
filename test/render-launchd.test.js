@@ -130,11 +130,19 @@ test("CLI prepares the monitor's data log directory when launchd logs use anothe
   lintPlist(t, context.output);
 });
 
-test("CLI uses the relay port for the monitor URL unless it is set explicitly", async (t) => {
+test("CLI uses the relay bind address and port for the monitor URL unless it is set explicitly", async (t) => {
   const cases = [
     ["default", {}, "http://127.0.0.1:8787"],
     ["custom port", { AGENT_RELAY_PORT: "9188" }, "http://127.0.0.1:9188"],
-    ["explicit URL", { AGENT_RELAY_PORT: "unused", AGENT_RELAY_MONITOR_URL: "https://relay.example.invalid/prefix" }, "https://relay.example.invalid/prefix"]
+    ["IPv4 wildcard", { AGENT_RELAY_HOST: "0.0.0.0" }, "http://127.0.0.1:8787"],
+    ["explicit IPv4 address", { AGENT_RELAY_HOST: "127.0.0.2", AGENT_RELAY_PORT: "9188" }, "http://127.0.0.2:9188"],
+    ["IPv6 wildcard", { AGENT_RELAY_HOST: "::" }, "http://[::1]:8787"],
+    ["IPv6 loopback", { AGENT_RELAY_HOST: "::1", AGENT_RELAY_PORT: "9188" }, "http://[::1]:9188"],
+    ["explicit IPv6 address", { AGENT_RELAY_HOST: "fd00::8" }, "http://[fd00::8]:8787"],
+    ["hostname", { AGENT_RELAY_HOST: "relay.local" }, "http://relay.local:8787"],
+    ["explicit URL", {
+      AGENT_RELAY_HOST: "unused/host", AGENT_RELAY_PORT: "unused", AGENT_RELAY_MONITOR_URL: "https://relay.example.invalid/prefix"
+    }, "https://relay.example.invalid/prefix"]
   ];
   for (const [name, overrides, url] of cases) await t.test(name, async (t) => {
     const context = await fixture(t);
@@ -233,6 +241,9 @@ test("CLI validates inputs before mutations and preserves the installed plist on
     ["monitor URL fragment", "monitor", { AGENT_RELAY_MONITOR_URL: "https://relay.example.invalid/team#status" }, /AGENT_RELAY_MONITOR_URL must not include a query or fragment/],
     ["invalid port", "server", { AGENT_RELAY_PORT: "65536" }, /AGENT_RELAY_PORT must be an integer/],
     ["invalid monitor fallback port", "monitor", { AGENT_RELAY_PORT: "9188/path" }, /AGENT_RELAY_PORT must be an integer/],
+    ["monitor fallback host with a path", "monitor", { AGENT_RELAY_HOST: "relay.local/path" }, /AGENT_RELAY_HOST must name a bind address/],
+    ["monitor fallback host with credentials", "monitor", { AGENT_RELAY_HOST: "agent@relay.local" }, /AGENT_RELAY_HOST must name a bind address/],
+    ["monitor fallback host with a port", "monitor", { AGENT_RELAY_HOST: "relay.local:80" }, /AGENT_RELAY_HOST must name a bind address/],
     ["invalid timeout", "worker", { AGENT_RELAY_TASK_TIMEOUT_MS: "0" }, /AGENT_RELAY_TASK_TIMEOUT_MS must be an integer/],
     ["invalid retention", "backup", { AGENT_RELAY_BACKUP_RETENTION: "1.5" }, /AGENT_RELAY_BACKUP_RETENTION must be an integer/]
   ];

@@ -25,9 +25,13 @@ export async function backupDatabase({
   let ownedPartialPath;
   try {
     release = acquireMutex(path.join(backupDir, ".backup-lock.sqlite"));
-    await readSourceIdentity(dbPath, sourceIdentity);
+    const currentSource = await readSourceIdentity(dbPath, sourceIdentity);
     source = new DatabaseSync(dbPath, { readOnly: true });
     source.exec("PRAGMA busy_timeout = 5000;");
+    if (currentSource.nlink > 1n && source.prepare("PRAGMA journal_mode").get().journal_mode === "wal") {
+      // SQLite can miss committed WAL rows when the same database has multiple hard-link paths.
+      throw new Error("cannot back up a WAL database with multiple hard links");
+    }
     if (source.prepare("PRAGMA page_count").get().page_count === 0) {
       throw new Error("source database file is empty");
     }

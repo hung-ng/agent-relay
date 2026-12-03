@@ -103,9 +103,14 @@ async function advanceTime(t, milliseconds) {
   }
 }
 
+function enableRegistrationTimers(t, start) {
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
+  t.mock.method(performance, "now", () => new Date().getTime() - start);
+}
+
 test("worker startup retries registration and replays work when the relay recovers", async (t) => {
   const start = Date.UTC(2026, 9, 23);
-  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
+  enableRegistrationTimers(t, start);
   const app = createServer({ dbPath: ":memory:", token: "" });
   const worker = new Worker({
     serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
@@ -173,7 +178,7 @@ test("worker reconnect and heartbeat honor bounded retry delays from registratio
   for (const [retryAfter, delayMs] of [[3, 3000], [600, 300_000]]) {
     await t.test(`Retry-After: ${retryAfter}`, async (t) => {
       const start = Date.UTC(2026, 9, 23);
-      t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
+      enableRegistrationTimers(t, start);
       const app = createServer({ dbPath: ":memory:", token: "" });
       const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", logger: { error() {} } });
       t.after(async () => { await worker.stop(); app.close(); });
@@ -215,7 +220,7 @@ test("worker reconnect and heartbeat honor bounded retry delays from registratio
 
 test("heartbeat registration delays carry over when the event stream disconnects", async (t) => {
   const start = Date.UTC(2026, 9, 23);
-  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
+  enableRegistrationTimers(t, start);
   const app = createServer({ dbPath: ":memory:", token: "" });
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", logger: { error() {} } });
   t.after(async () => { await worker.stop(); app.close(); });
@@ -250,6 +255,37 @@ test("heartbeat registration delays carry over when the event stream disconnects
   assert.deepEqual(registrations, [0, 0, 3000]);
   assert.equal(requests.filter(({ path }) => path === "/v1/events").length, 1);
   assert.equal(app.store.getAgent("worker").status, "online");
+});
+
+test("wall-clock changes do not shorten or extend a registration cooldown", async (t) => {
+  for (const shift of [-3_600_000, 3_600_000]) {
+    await t.test(shift > 0 ? "clock moves forward" : "clock moves backward", async (t) => {
+      const start = Date.UTC(2026, 9, 23);
+      enableRegistrationTimers(t, start);
+      let wallOffset = 0;
+      t.mock.method(Date, "now", () => new Date().getTime() + wallOffset);
+      const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+      t.after(() => worker.stop());
+      const registrations = [];
+      t.mock.method(globalThis, "fetch", async () => {
+        registrations.push(performance.now());
+        if (registrations.length === 1) {
+          return Response.json({}, { status: 429, headers: { "Retry-After": "3" } });
+        }
+        return Response.json({});
+      });
+
+      await assert.rejects(worker.register(), { status: 429 });
+      wallOffset = shift;
+      const registered = worker.register().then(() => true, () => false);
+
+      await advanceTime(t, 2999);
+      assert.deepEqual(registrations, [0]);
+      await advanceTime(t, 1);
+      assert.deepEqual(registrations, [0, 3000]);
+      assert.equal(await registered, true);
+    });
+  }
 });
 
 test("scheduled heartbeats keep a running claim alive during slow reconciliation", async (t) => {
@@ -425,6 +461,57 @@ test("failed job status reads still replay cached replies and pending work", asy
   assert.deepEqual(checkedJobs, ["/v1/jobs/running", "/v1/jobs/cached-job"]);
   assert.equal(controller.signal.aborted, false);
   assert.equal(worker.jobOutcomes.get("cached-job"), outcome);
+});
+
+test("a recovery pass replays missed work while new jobs replace the current job", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+  });
+  const liveIds = ["live-0", "live-1", "live-2"];
+  const tasks = liveIds.map(() => ({ started: Promise.withResolvers(), finished: Promise.withResolvers() }));
+  t.after(async () => {
+    for (const task of tasks) task.finished.resolve();
+    await worker.stop();
+    app.close();
+  });
+  const create = (id) => app.store.createJob({
+    id, kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: id }
+  });
+  create("missed");
+  liveIds.forEach(create);
+  worker.runAgentTask = async ({ prompt }) => {
+    const task = tasks[liveIds.indexOf(prompt)];
+    if (task) {
+      task.started.resolve();
+      await task.finished.promise;
+    }
+    return { stdout: prompt };
+  };
+  const requests = mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  const statusPaths = liveIds.map((id) => `/v1/jobs/${id}`);
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const current = statusPaths.indexOf(new URL(url).pathname);
+    const response = await relayFetch(url, options);
+    if (current >= 0 && current + 1 < tasks.length) {
+      worker.enqueueWork("job", { id: liveIds[current + 1] });
+      tasks[current].finished.resolve();
+      await tasks[current + 1].started.promise;
+    }
+    return response;
+  });
+
+  await worker.register();
+  worker.enqueueWork("job", { id: liveIds[0] });
+  await tasks[0].started.promise;
+  await worker.reconcileWork();
+
+  assert.deepEqual(requests.map(({ path }) => path).filter((path) => path === "/v1/pending" || statusPaths.includes(path)),
+    [statusPaths[0], "/v1/pending"]);
+  for (const task of tasks) task.finished.resolve();
+  await worker.drainPromise;
+  assert.equal(app.store.getJob("missed").status, "completed");
 });
 
 test("stalled cached outcome reads leave successive recovery passes free to replay work", async (t) => {

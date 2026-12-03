@@ -85,6 +85,53 @@ test("a backup rejects a missing source without creating an empty database", asy
   assert.deepEqual(await readdir(backupDir), []);
 });
 
+test("a backup reads committed WAL rows through the source path or a symlink and rejects hard links", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-wal-alias-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  const symbolicPath = path.join(root, "symbolic.db");
+  const hardPath = path.join(root, "hard.db");
+  const script = fileURLToPath(new URL("../scripts/backup-db.mjs", import.meta.url));
+  const runBackup = (source) => spawnSync(process.execPath, [script], {
+    env: { ...process.env, AGENT_RELAY_DB: source, AGENT_RELAY_BACKUP_DIR: backupDir, AGENT_RELAY_BACKUP_RETENTION: "1" },
+    encoding: "utf8", timeout: 5000
+  });
+
+  const initial = new Store(dbPath);
+  try { initial.registerAgent({ id: "checkpointed", hostId: "test" }); }
+  finally { initial.close(); }
+  const live = new Store(dbPath);
+  try {
+    live.registerAgent({ id: "only-in-wal", hostId: "test" });
+    assert.ok((await stat(`${dbPath}-wal`)).size > 0);
+    await symlink(dbPath, symbolicPath);
+
+    let latest;
+    for (const sourcePath of [dbPath, symbolicPath]) {
+      const child = runBackup(sourcePath);
+      assert.ifError(child.error);
+      assert.equal(child.status, 0, child.stderr);
+      latest = JSON.parse(child.stdout).path;
+      const snapshot = new DatabaseSync(latest, { readOnly: true });
+      try {
+        assert.deepEqual(snapshot.prepare("SELECT id FROM agents ORDER BY id").all().map(({ id }) => id), ["checkpointed", "only-in-wal"]);
+      } finally { snapshot.close(); }
+    }
+
+    const previous = await readFile(latest);
+    const previousFiles = (await readdir(backupDir)).sort();
+    await link(dbPath, hardPath);
+    const child = runBackup(hardPath);
+    assert.ifError(child.error);
+    assert.equal(child.status, 1, child.stdout || child.stderr);
+    assert.match(child.stderr, /cannot back up a WAL database with multiple hard links/);
+    assert.deepEqual((await readdir(backupDir)).sort(), previousFiles);
+    assert.deepEqual(await readFile(latest), previous);
+    assert.deepEqual(live.listAgents().map(({ id }) => id), ["checkpointed", "only-in-wal"]);
+  } finally { live.close(); }
+});
+
 test("backup keeps the previous snapshot if the new snapshot cannot be flushed", async (t) => {
   const cases = [["snapshot file", false]];
   if (["darwin", "linux"].includes(process.platform)) {
@@ -224,7 +271,11 @@ test("a replaced source path cannot cause retention to unlink the original sourc
   await mkdir(backupDir);
   const original = path.join(backupDir, "agent-relay-20261019T120000000Z.db");
   const replacement = path.join(root, "restored.db");
-  for (const filename of [original, replacement]) new Store(filename).close();
+  for (const filename of [original, replacement]) {
+    const database = new DatabaseSync(filename);
+    try { database.exec("CREATE TABLE samples(value)"); }
+    finally { database.close(); }
+  }
   await link(original, dbPath);
   const before = await readFile(original);
   const initial = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });

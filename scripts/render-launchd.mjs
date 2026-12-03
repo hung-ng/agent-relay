@@ -2,6 +2,8 @@
 import path from "node:path";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, readFile, stat } from "node:fs/promises";
+import { isIP } from "node:net";
+import { domainToASCII } from "node:url";
 import { writePrivateFile } from "../src/files.js";
 import { normalizeRelayBaseUrl } from "../src/http.js";
 import { validateAgentId } from "../src/identifiers.js";
@@ -20,6 +22,7 @@ async function main() {
   const data = process.env.AGENT_RELAY_DATA ?? (root ? path.join(root, "data") : undefined);
   const logDir = process.env.AGENT_RELAY_LOG_DIR ?? (data ? path.join(data, "logs") : undefined);
   const agentKind = process.env.AGENT_KIND ?? "probe";
+  const relayHost = process.env.AGENT_RELAY_HOST ?? "127.0.0.1";
   const relayPort = process.env.AGENT_RELAY_PORT ?? "8787";
   const monitorUrl = process.env.AGENT_RELAY_MONITOR_URL;
   const values = {
@@ -31,11 +34,11 @@ async function main() {
     AGENT_RELAY_TOKEN: process.env.AGENT_RELAY_TOKEN ?? "",
     AGENT_RELAY_PREVIOUS_TOKEN: process.env.AGENT_RELAY_PREVIOUS_TOKEN ?? "",
     AGENT_RELAY_TASK_TIMEOUT_MS: process.env.AGENT_RELAY_TASK_TIMEOUT_MS ?? "600000",
-    AGENT_RELAY_HOST: process.env.AGENT_RELAY_HOST ?? "127.0.0.1",
+    AGENT_RELAY_HOST: relayHost,
     AGENT_RELAY_PORT: relayPort,
     AGENT_RELAY_URL: process.env.AGENT_RELAY_URL,
     AGENT_RELAY_TOKEN_FILE: process.env.AGENT_RELAY_TOKEN_FILE ?? (data ? path.join(data, "agent-relay.token") : undefined),
-    AGENT_RELAY_MONITOR_URL: monitorUrl ?? `http://127.0.0.1:${relayPort}`,
+    AGENT_RELAY_MONITOR_URL: monitorUrl,
     AGENT_RELAY_MONITOR_AGENT_ID: process.env.AGENT_RELAY_MONITOR_AGENT_ID ?? process.env.AGENT_ID ?? "probe@hung-mini",
     AGENT_RELAY_MONITOR_CAPABILITY: process.env.AGENT_RELAY_MONITOR_CAPABILITY ?? "network.probe",
     AGENT_RELAY_BACKUP_RETENTION: process.env.AGENT_RELAY_BACKUP_RETENTION ?? "7",
@@ -48,7 +51,10 @@ async function main() {
   const template = await readFile(templatePath, "utf8");
   const placeholders = /@@([A-Z0-9_]+)@@/g;
   const names = new Set([...template.matchAll(placeholders)].map((match) => match[1]));
-  if (names.has("AGENT_RELAY_MONITOR_URL") && monitorUrl === undefined) names.add("AGENT_RELAY_PORT");
+  if (names.has("AGENT_RELAY_MONITOR_URL") && monitorUrl === undefined) {
+    values.AGENT_RELAY_MONITOR_URL = `http://${monitorHostname(relayHost)}:${relayPort}`;
+    names.add("AGENT_RELAY_PORT");
+  }
   for (const name of names) {
     if (!Object.hasOwn(values, name) || values[name] === undefined || (values[name] === "" && !["AGENT_RELAY_TOKEN", "AGENT_RELAY_PREVIOUS_TOKEN"].includes(name))) {
       throw new Error(`missing value for ${name}`);
@@ -97,6 +103,16 @@ async function main() {
   for (const directory of directories) await mkdir(directory, { recursive: true, mode: 0o700 });
   await writePrivateFile(outputPath, rendered);
   console.log(`wrote ${outputPath}`);
+}
+
+function monitorHostname(host) {
+  if (isIP(host) === 6 && !host.includes("%")) {
+    const { hostname } = new URL(`http://[${host}]`);
+    return hostname === "[::]" ? "[::1]" : hostname;
+  }
+  const hostname = /^[\p{L}\p{N}\p{M}_.-]+$/u.test(host) && domainToASCII(host);
+  if (!hostname) throw new Error("AGENT_RELAY_HOST must name a bind address for the default monitor URL");
+  return hostname === "0.0.0.0" ? "127.0.0.1" : hostname;
 }
 
 async function validateDirectory(directory) {

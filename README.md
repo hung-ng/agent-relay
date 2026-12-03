@@ -265,11 +265,13 @@ Before using a remote worker, choose the server bind address, private URL, port,
 
 The server can also run a daily SQLite backup and a minute-by-minute monitor. Render `backup.plist.template` and `monitor.plist.template` with the same `AGENT_RELAY_ROOT`, `AGENT_RELAY_DATA`, and `AGENT_RELAY_LOG_DIR` values. Set `AGENT_RELAY_BACKUP_RETENTION` to the number of daily copies to keep. The monitor checks `/healthz`, `/readyz`, and the expected online worker capability, then records its last result in `data/monitor-state.json`.
 
-The rendered monitor uses the loopback address and `AGENT_RELAY_PORT` unless `AGENT_RELAY_MONITOR_URL` is set. It checks all three endpoints concurrently with a ten-second request timeout and requires successful health and readiness payloads. Concurrent checks each append a log entry. The monitor updates its state file atomically with the result of the most recently started check that has finished. It records the check order as `check_sequence` and uses a private SQLite file beside the state file, named `.monitor-state.json.lock.sqlite` by default.
+The rendered monitor follows `AGENT_RELAY_HOST` and `AGENT_RELAY_PORT` unless `AGENT_RELAY_MONITOR_URL` is set. A wildcard bind uses the matching IPv4 or IPv6 loopback address. The monitor checks all three endpoints concurrently with a ten-second request timeout and requires successful health and readiness payloads. Concurrent checks each append a log entry. The monitor updates its state file atomically with the result of the most recently started check that has finished. It records the check order as `check_sequence` and uses a private SQLite file beside the state file, named `.monitor-state.json.lock.sqlite` by default.
 
 A SQLite lock prevents overlapping backups and releases automatically if the backup process exits or crashes.
 
 Backup recovery removes abandoned snapshot partials and their SQLite rollback journals under the SQLite lock. Retention always keeps the snapshot just verified, including when the system clock moves backward. Cleanup and retention preserve the source database through symlinks and hard links. A backup destination that points to the source is rejected. Only backup scripts using the SQLite lock participate in writer exclusion; older PID-file-only scripts do not coordinate with current writers.
+
+Backup rejects WAL databases with multiple hard links and keeps previous snapshots. SQLite looks up the WAL by pathname, so opening the wrong hard link can omit committed writes.
 
 The backup flushes the verified snapshot before pruning older copies. On macOS and Linux it also flushes the backup directory after publishing the new file.
 
