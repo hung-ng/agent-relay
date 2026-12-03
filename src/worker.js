@@ -39,6 +39,7 @@ export class Worker {
     this.jobControllers = new Map();
     this.jobOutcomes = new Map();
     this.messageReplies = new Map();
+    this.outputRetryAt = new WeakMap();
     this.pendingWork = new Map();
     this.pendingCursors = { messages: null, jobs: null };
     this.replayJobsFirst = false;
@@ -409,6 +410,16 @@ export class Worker {
     return this.kind === "claude" || this.kind === "codex";
   }
 
+  #outputRetryPending(output) {
+    return (this.outputRetryAt.get(output) ?? 0) > performance.now();
+  }
+
+  #deferOutput(output, error) {
+    if (output && error?.retryAfterMs > 0) {
+      this.outputRetryAt.set(output, performance.now() + Math.min(error.retryAfterMs, MAX_WORKER_RETRY_AFTER_MS));
+    }
+  }
+
   handleEvent({ event, data }) {
     if (!data || typeof data !== "object") return;
     if ((event === "job.created" || event === "job.queued") && (data.target_agent ?? data.retry_agent) === this.agentId) {
@@ -437,6 +448,7 @@ export class Worker {
         const outcome = this.jobOutcomes.get(id);
         if (outcome && item.attempts >= outcome.attempts) this.jobOutcomes.delete(id);
       }
+      if (this.#outputRetryPending(this.jobOutcomes.get(id))) return;
       if (this.activeJobs.has(id) && !active?.controller.signal.aborted) {
         if (active?.deliveringOutcome) active.hasPendingHint = true;
         return;
@@ -498,6 +510,7 @@ export class Worker {
 
   async handleMessage({ id }) {
     if (this.stopped || this.activeMessages.has(id)) return;
+    if (this.#outputRetryPending(this.messageReplies.get(id))) return;
     this.activeMessages.add(id);
     try {
       const route = `/v1/messages/${encodeURIComponent(id)}`;
@@ -542,6 +555,9 @@ export class Worker {
         throw new Error("relay did not confirm the message acknowledgement");
       }
       this.messageReplies.delete(id);
+    } catch (error) {
+      this.#deferOutput(this.messageReplies.get(id), error);
+      throw error;
     } finally {
       this.activeMessages.delete(id);
     }
@@ -550,14 +566,14 @@ export class Worker {
   async deliverMessageReply(id, reply) {
     for (;;) {
       let receipt;
+      let sent = reply;
       try {
         receipt = await this.request("/v1/messages", { method: "POST", body: reply });
       } catch (error) {
-        if (![400, 413, 422].includes(error.status)) throw error;
+        if (!isOutputLimitError(error)) throw error;
         const failure = `worker could not deliver its reply: HTTP ${error.status}`;
-        reply = { ...reply, payload: { body: failure, error: failure, in_reply_to: id } };
-        this.messageReplies.set(id, reply);
-        receipt = await this.request("/v1/messages", { method: "POST", body: reply });
+        sent = { ...reply, payload: { body: failure, error: failure, in_reply_to: id } };
+        receipt = await this.request("/v1/messages", { method: "POST", body: sent });
       }
       const stored = receipt?.message;
       if (stored?.id !== reply.id || typeof stored.sender !== "string" || typeof stored.recipient !== "string"
@@ -569,7 +585,7 @@ export class Worker {
           && stored.type === reply.type && stored.conversation_id === reply.conversation_id) {
         if (stored.payload?.in_reply_to === id) return;
         if (stored.payload?.in_reply_to === undefined) {
-          const { in_reply_to, ...legacyPayload } = reply.payload;
+          const { in_reply_to, ...legacyPayload } = sent.payload;
           if (isDeepStrictEqual(stored.payload, legacyPayload)) return;
         }
       }
@@ -583,6 +599,7 @@ export class Worker {
 
   async handleJob(job, { cachedOutcome = null, hasPendingHint = false } = {}) {
     if (this.stopped || this.activeJobs.has(job.id)) return;
+    if (this.#outputRetryPending(cachedOutcome ?? this.jobOutcomes.get(job.id))) return;
     this.activeJobs.add(job.id);
     const controller = new AbortController();
     const active = {
@@ -671,14 +688,11 @@ export class Worker {
       try {
         response = await this.request(`${route}/${outcome.action}`, { method: "POST", body: outcome.body, signal });
       } catch (error) {
-        if (signal.aborted || ![400, 413, 422].includes(error.status)) throw error;
-        const { claimToken, attempts } = outcome;
-        outcome = {
-          action: "fail", claimToken, attempts,
-          body: { error: `worker could not deliver its result: HTTP ${error.status}`, retryable: false, claim_token: claimToken }
+        if (signal.aborted || !isOutputLimitError(error)) throw error;
+        const body = {
+          error: `worker could not deliver its result: HTTP ${error.status}`, retryable: false, claim_token: outcome.claimToken
         };
-        this.jobOutcomes.set(id, outcome);
-        response = await this.request(`${route}/fail`, { method: "POST", body: outcome.body, signal });
+        response = await this.request(`${route}/fail`, { method: "POST", body, signal });
       }
       const receipt = response?.job;
       const status = receipt?.status;
@@ -693,7 +707,10 @@ export class Worker {
       }
       active.replayAfterDelivery = status === "queued";
     } catch (error) {
-      if (signal.aborted || error.status !== 409 || !active.hasPendingHint) throw error;
+      if (signal.aborted || !active.hasPendingHint || error.status !== 409 || error.message !== "job claim is no longer current") {
+        this.#deferOutput(outcome, error);
+        throw error;
+      }
       active.replayAfterDelivery = true;
     }
     if (this.jobOutcomes.get(id) === outcome) this.jobOutcomes.delete(id);
@@ -755,6 +772,11 @@ function matchesJobAttempt(job, { attempts, claimToken }) {
 function isMissingJob(error) {
   // An intermediary can return 404 for the route while the job still exists.
   return error?.status === 404 && error.message === "job not found";
+}
+
+function isOutputLimitError(error) {
+  if (error?.retryAfterMs !== undefined || error?.code === "ETIMEDOUT") return false;
+  return error?.status === 413 || (error?.status === 400 && /^request body exceeds \d+ levels of nesting$/.test(error.message));
 }
 
 export function agentTaskArgs(command, payload = {}) {

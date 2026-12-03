@@ -154,11 +154,41 @@ test("task wait continues after temporary relay and transport errors", async (t)
   assert.equal(process.exitCode, previousExitCode);
 });
 
+test("task submission resumes polling after a temporary 404 from the proxy", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  enableRetryTimers(t, Date.UTC(2026, 0, 1));
+  await flushTimers();
+  const output = t.mock.method(console, "log", () => {});
+  const diagnostics = t.mock.method(console, "error", () => {});
+  const queued = { id: "job", status: "queued" };
+  const completed = { ...queued, status: "completed" };
+  let reads = 0;
+  const fetch = t.mock.method(globalThis, "fetch", async (_url, { method }) => {
+    if (method === "POST") return Response.json({ job: queued });
+    if (reads++ === 0) return new Response("<html>Not Found</html>", { status: 404 });
+    return Response.json({ job: completed });
+  });
+
+  const waiting = main(["task", "--server", "http://relay", "--target-agent", "worker", "--prompt", "inspect", "--id", "job", "--wait-ms", "1500"]);
+  await flushTimers();
+  t.mock.timers.tick(500);
+  await flushTimers();
+  t.mock.timers.tick(1000);
+  await waiting;
+
+  assert.deepEqual(fetch.mock.calls.map(({ arguments: [, { method }] }) => method), ["POST", "GET", "GET"]);
+  assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), completed);
+  assert.equal(diagnostics.mock.callCount(), 0);
+  assert.equal(process.exitCode, previousExitCode);
+});
+
 test("task wait respects Retry-After without retrying too soon", async (t) => {
   const now = Date.UTC(2026, 0, 1);
   const nextSecond = new Date(now + 1000).toUTCString();
   for (const [name, status, header, retryAt] of [
     ["delay seconds", 429, "1", 1000],
+    ["missing route delay", 404, "1", 1000],
     ["HTTP date", 503, nextSecond, 1000],
     ["invalid header", 429, "later", 500],
     ["zero delay", 429, "0", 500],
@@ -195,31 +225,33 @@ test("task wait respects Retry-After without retrying too soon", async (t) => {
 });
 
 test("task wait stops at its deadline when Retry-After runs longer", async (t) => {
-  const previousExitCode = process.exitCode;
-  t.after(() => { process.exitCode = previousExitCode; });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const output = t.mock.method(console, "log", () => {});
-  const running = { id: "job", status: "running" };
-  let attempts = 0;
-  const fetch = t.mock.method(globalThis, "fetch", async () => attempts++ === 0
-    ? Response.json({ job: running })
-    : Response.json({ error: "temporarily unavailable" }, {
-      status: 503, headers: { "Retry-After": "999999999999999999999999999999" }
-    })
-  );
+  for (const status of [503, 404]) await t.test(`HTTP ${status}`, async (t) => {
+    const previousExitCode = process.exitCode;
+    t.after(() => { process.exitCode = previousExitCode; });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const output = t.mock.method(console, "log", () => {});
+    const running = { id: "job", status: "running" };
+    let attempts = 0;
+    const fetch = t.mock.method(globalThis, "fetch", async () => attempts++ === 0
+      ? Response.json({ job: running })
+      : Response.json({ error: "temporarily unavailable" }, {
+        status, headers: { "Retry-After": "999999999999999999999999999999" }
+      })
+    );
 
-  const waiting = main(["task", "wait", "--server", "http://relay", "--job-id", "job", "--wait-ms", "1500"]);
-  await flushTimers();
-  t.mock.timers.tick(500);
-  await flushTimers();
-  t.mock.timers.tick(999);
-  await flushTimers();
-  t.mock.timers.tick(1);
-  await waiting;
+    const waiting = main(["task", "wait", "--server", "http://relay", "--job-id", "job", "--wait-ms", "1500"]);
+    await flushTimers();
+    t.mock.timers.tick(500);
+    await flushTimers();
+    t.mock.timers.tick(999);
+    await flushTimers();
+    t.mock.timers.tick(1);
+    await waiting;
 
-  assert.equal(fetch.mock.callCount(), 2);
-  assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), running);
-  assert.equal(process.exitCode, 3);
+    assert.equal(fetch.mock.callCount(), 2);
+    assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), running);
+    assert.equal(process.exitCode, 3);
+  });
 });
 
 test("task wait honors Retry-After after an error body times out", async (t) => {
@@ -295,7 +327,9 @@ test("permanent job status errors and single-shot requests do not retry", async 
     ["missing job ID on zero wait", ["wait", "--wait-ms", "0"], () => Response.json({ job: { status: "completed" } }), /expected job ID job/],
     ["unexpected error", wait, () => { throw new TypeError("unexpected error"); }, /unexpected error/],
     ["status", ["status"], unavailable, /temporary relay failure/],
-    ["zero wait", ["wait", "--wait-ms", "0"], unavailable, /temporary relay failure/]
+    ["zero wait", ["wait", "--wait-ms", "0"], unavailable, /temporary relay failure/],
+    ["status with a missing route", ["status"], () => new Response("Not Found", { status: 404 }), /request failed: 404/],
+    ["zero wait with a missing route", ["wait", "--wait-ms", "0"], () => new Response("Not Found", { status: 404 }), /request failed: 404/]
   ];
   for (const [name, args, read, error] of cases) await t.test(name, async (t) => {
     const previousExitCode = process.exitCode;
@@ -419,7 +453,7 @@ test("inline arguments preserve equals signs in prompts and URLs", () => {
 
 test("task submission prints the durable job receipt when polling fails", async (t) => {
   const failures = [
-    ["status route unavailable", () => Response.json({ error: "status route unavailable" }, { status: 404 }), /status route unavailable/],
+    ["job missing", () => Response.json({ error: "job not found" }, { status: 404 }), /job not found/],
     ["different job in the status receipt", () => Response.json({ job: { id: "other", status: "completed" } }), /expected job ID/]
   ];
   for (const [name, read, error] of failures) await t.test(name, async (t) => {

@@ -282,7 +282,8 @@ async function waitForJob(server, id, { headers, timeoutMs, initialJob = null })
         job = await getJob(server, id, headers, controller.signal);
         if (isTerminal(job.status)) return { job, timedOut: false };
       } catch (error) {
-        if (!isRetryableRelayError(error)) throw error;
+        const missingRoute = error?.status === 404 && error.message !== "job not found";
+        if (!missingRoute && !isRetryableRelayError(error)) throw error;
         pollDelayMs = Math.max(pollDelayMs, error.retryAfterMs ?? 0);
       }
       await timers.setTimeout(Math.min(pollDelayMs, timeoutMs), undefined, { signal: controller.signal });

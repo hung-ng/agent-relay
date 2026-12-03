@@ -1559,6 +1559,208 @@ test("a missing result route does not discard an outcome for an active claim", a
   assert.equal(deliveries, 3);
 });
 
+test("delivery retries retain the original worker output", async (t) => {
+  const cases = [
+    { name: "proxy 400 on a result", status: 400 },
+    { name: "proxy 422 on a reply", status: 422, reply: true },
+    { name: "temporary 413 on a reply", status: 413, reply: true, retryAfter: "0" },
+    { name: "undelivered compact result", status: 413, fallbackFails: true },
+    { name: "undelivered compact reply", status: 413, fallbackFails: true, reply: true },
+    { name: "proxy 409 during pending replay", status: 409 }
+  ];
+  for (const { name, status, reply, retryAfter, fallbackFails } of cases) await t.test(name, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+      logger: { log() {}, error() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    const deliveryRoute = reply ? "/v1/messages" : "/v1/jobs/review/complete";
+    const fallbackRoute = reply ? deliveryRoute : "/v1/jobs/review/fail";
+    let rejected = false;
+    let fallbackFailed = false;
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      const { pathname } = new URL(url);
+      if (!rejected && pathname === deliveryRoute) {
+        rejected = true;
+        if (status === 409) await worker.replayPending();
+        return new Response("proxy rejected delivery", {
+          status, headers: retryAfter ? { "Retry-After": retryAfter } : undefined
+        });
+      }
+      if (fallbackFails && !fallbackFailed && pathname === fallbackRoute) {
+        fallbackFailed = true;
+        return Response.json({ error: "relay temporarily unavailable" }, { status: 503 });
+      }
+      return relayFetch(url, options);
+    });
+    let executions = 0;
+    worker.runAgentTask = async () => ({ stdout: `result ${++executions}` });
+    await worker.register();
+
+    if (reply) {
+      const message = app.store.createMessage({
+        id: "review", sender: "operator", recipient: "worker", type: "request", payload: { body: "work" }
+      });
+      await assert.rejects(worker.handleMessage(message), { status: fallbackFails ? 503 : status });
+      assert.equal(app.store.getMessage(message.id).status, "delivered");
+      await worker.reconcileCachedMessageReplies();
+      assert.equal(app.store.getMessage(message.id).status, "acknowledged");
+      assert.deepEqual(app.store.getMessage("reply:review").payload.result, { stdout: "result 1" });
+    } else {
+      const job = app.store.createJob({
+        id: "review", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "work" }
+      });
+      await assert.rejects(worker.handleJob(job), { status: fallbackFails ? 503 : status });
+      assert.equal(app.store.getJob(job.id).status, "running");
+      await worker.reconcileCachedJobOutcomes();
+      const completed = app.store.getJob(job.id);
+      assert.equal(completed.status, "completed");
+      assert.equal(completed.attempts, 1);
+      assert.deepEqual(completed.result, { stdout: "result 1" });
+    }
+    assert.equal(executions, 1);
+  });
+});
+
+test("cached worker output waits for Retry-After while other work runs", async (t) => {
+  for (const [type, seconds, delayMs] of [
+    ["result", 10, 10_000], ["reply", 600, 300_000], ["acknowledgement", 10, 10_000]
+  ]) await t.test(type, async (t) => {
+    const start = Date.UTC(2026, 9, 23);
+    enableRegistrationTimers(t, start);
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+      logger: { log() {}, error() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    const route = {
+      result: "/v1/jobs/review/complete", reply: "/v1/messages", acknowledgement: "/v1/messages/review/ack"
+    }[type];
+    const attempts = [];
+    t.mock.method(globalThis, "fetch", (url, options) => {
+      if (new URL(url).pathname === route) {
+        attempts.push(Date.now() - start);
+        if (attempts.length === 1) {
+          return Response.json({ error: "try again later" }, { status: 429, headers: { "Retry-After": String(seconds) } });
+        }
+      }
+      return relayFetch(url, options);
+    });
+    const executions = [];
+    worker.runAgentTask = async ({ prompt }) => { executions.push(prompt); return { stdout: prompt }; };
+    await worker.register();
+
+    if (type === "result") {
+      const job = app.store.createJob({
+        id: "review", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "review" }
+      });
+      await assert.rejects(worker.handleJob(job), { status: 429 });
+    } else {
+      const message = app.store.createMessage({
+        id: "review", sender: "operator", recipient: "worker", type: "request", payload: { body: "review" }
+      });
+      await assert.rejects(worker.handleMessage(message), { status: 429 });
+    }
+
+    const unrelated = app.store.createJob({
+      id: "other", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "other" }
+    });
+    const reconcile = () => type === "result" ? worker.reconcileCachedJobOutcomes() : worker.reconcileCachedMessageReplies();
+    await worker.replayPending();
+    await worker.drainPromise;
+    await reconcile();
+    assert.equal(app.store.getJob(unrelated.id).status, "completed");
+    assert.deepEqual(attempts, [0]);
+
+    t.mock.timers.tick(delayMs - 1);
+    await reconcile();
+    assert.deepEqual(attempts, [0]);
+    t.mock.timers.tick(1);
+    await reconcile();
+    assert.deepEqual(attempts, [0, delayMs]);
+    assert.deepEqual(executions, ["review", "other"]);
+    if (type === "result") {
+      assert.deepEqual(app.store.getJob("review").result, { stdout: "review" });
+    } else {
+      assert.equal(app.store.getMessage("review").status, "acknowledged");
+      assert.equal(app.store.getMessage("reply:review").payload.body, "review");
+    }
+  });
+});
+
+test("deferred results still follow requeues and cancellations", async (t) => {
+  for (const action of ["requeue", "cancel"]) await t.test(action, async (t) => {
+    enableRegistrationTimers(t, Date.UTC(2026, 9, 23));
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+      logger: { log() {}, error() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    let deliveries = 0;
+    t.mock.method(globalThis, "fetch", (url, options) => {
+      if (new URL(url).pathname.endsWith("/complete") && ++deliveries === 1) {
+        return new Response(null, { status: 429, headers: { "Retry-After": "30" } });
+      }
+      return relayFetch(url, options);
+    });
+    let executions = 0;
+    worker.runAgentTask = async () => ({ stdout: `result ${++executions}` });
+    await worker.register();
+    const job = app.store.createJob({ id: "review", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+    await assert.rejects(worker.handleJob(job), { status: 429 });
+    const active = app.store.getJob(job.id);
+
+    if (action === "requeue") {
+      app.store.failJobBy(job.id, "retry", worker.agentId, active.claim_token);
+      await worker.replayPending();
+      await worker.drainPromise;
+      assert.equal(app.store.getJob(job.id).attempts, 2);
+      assert.deepEqual(app.store.getJob(job.id).result, { stdout: "result 2" });
+      assert.equal(deliveries, 2);
+    } else {
+      app.store.cancelJob(job.id);
+      await worker.reconcileCachedJobOutcomes();
+      assert.equal(app.store.getJob(job.id).status, "cancelled");
+      assert.equal(deliveries, 1);
+    }
+    assert.equal(worker.jobOutcomes.has(job.id), false);
+  });
+});
+
+test("worker sends a compact error after the relay rejects nested output", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { log() {}, error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const nested = Array.from({ length: 129 }).reduce((value) => ({ nested: value }), null);
+  worker.runAgentTask = async () => ({ stdout: "result", nested });
+  await worker.register();
+
+  const job = app.store.createJob({ id: "job", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  await worker.handleJob(job);
+  const failed = app.store.getJob(job.id);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.attempts, 1);
+  assert.match(failed.error, /HTTP 400/);
+
+  const message = app.store.createMessage({ id: "review", sender: "operator", recipient: "worker", type: "request" });
+  await worker.handleMessage(message);
+  assert.equal(app.store.getMessage(message.id).status, "acknowledged");
+  assert.match(app.store.getMessage("reply:review").payload.error, /HTTP 400/);
+});
+
 test("unconfirmed job routes preserve the result for the same claim", async (t) => {
   const cases = [
     ["status route missing", "", 404, () => new Response("<h1>Not found</h1>", { status: 404 })],
