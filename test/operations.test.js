@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { truncateSync } from "node:fs";
 import { access, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -99,6 +100,31 @@ test("an empty source file cannot displace the last backup", async (t) => {
 
   assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".db")), [path.basename(first.path)]);
   assert.deepEqual(await readFile(first.path), snapshot);
+});
+
+test("a source truncated during backup cannot displace the last copy", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-truncated-backup-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  const store = new Store(dbPath);
+  store.registerAgent({ id: "worker", hostId: "host" });
+  store.close();
+  const initial = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+  const originalExec = DatabaseSync.prototype.exec;
+  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    if (sql.startsWith("VACUUM INTO ")) truncateSync(dbPath);
+    return originalExec.call(this, sql);
+  });
+
+  await assert.rejects(backupDatabase({
+    dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+  }));
+
+  assert.deepEqual((await readdir(backupDir)).filter((name) => !name.startsWith(".")), [path.basename(initial.path)]);
+  const snapshot = new DatabaseSync(initial.path, { readOnly: true });
+  try { assert.equal(snapshot.prepare("SELECT id FROM agents").get().id, "worker"); }
+  finally { snapshot.close(); }
 });
 
 test("recovers a backup lock left by a dead process", async () => {

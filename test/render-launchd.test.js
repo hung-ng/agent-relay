@@ -168,6 +168,8 @@ test("CLI validates inputs before mutations and preserves the installed plist on
     ["relative node", "server", { NODE_BIN: "node" }, /NODE_BIN must be an absolute path/],
     ["relative token file", "monitor", { AGENT_RELAY_TOKEN_FILE: "relative.token" }, /AGENT_RELAY_TOKEN_FILE must be an absolute path/],
     ["empty identity", "worker", { AGENT_ID: "" }, /missing value for AGENT_ID/],
+    ["identity outside Latin-1", "worker", { AGENT_ID: "worker-😀" }, /AGENT_ID must roundtrip X-Agent-ID/],
+    ["identity with trailing space", "worker", { AGENT_ID: "worker " }, /AGENT_ID must roundtrip X-Agent-ID/],
     ["nested log path", "worker", { AGENT_ID: "../outside/worker" }, /AGENT_ID must not contain path separators/],
     ["backslash identity", "worker", { AGENT_ID: "nested\\worker" }, /AGENT_ID must not contain path separators/],
     ["invalid XML", "server", { AGENT_RELAY_TOKEN: "secret\u0001value" }, /invalid XML character in AGENT_RELAY_TOKEN/],

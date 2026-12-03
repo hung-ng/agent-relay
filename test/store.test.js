@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Store } from "../src/store.js";
 import { Worker } from "../src/worker.js";
 
@@ -309,5 +310,70 @@ test("stale legacy IDs cannot notify a different running job", async (t) => {
     assert.deepEqual(notifications, []);
     assert.equal(store.getJob(validId).status, "running");
     assert.equal(store.db.prepare("SELECT status FROM jobs WHERE CAST(id AS BLOB) = ?").get(storedId).status, "failed");
+  });
+});
+
+test("legacy IDs cannot fill the worker or MCP pending limits", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const insertMessage = store.db.prepare(`
+    INSERT INTO messages (id, sender, recipient, payload, created_at)
+    VALUES (CAST(? AS TEXT), 'operator', 'worker', '{"body":"legacy message"}', '2000-01-01T00:00:00.000Z')
+  `);
+  const insertJob = store.db.prepare(`
+    INSERT INTO jobs (id, kind, requested_by, target_agent, payload, created_at)
+    VALUES (CAST(? AS TEXT), 'agent.task', 'operator', 'worker', '{}', '2000-01-01T00:00:00.000Z')
+  `);
+  for (let index = 0; index < 200; index += 1) {
+    const tail = index % 2 ? [0, 120] : [0x80];
+    const bytes = Buffer.concat([Buffer.from(`legacy-${index}`), Buffer.from(tail)]);
+    insertMessage.run(bytes);
+    insertJob.run(bytes);
+  }
+  for (const id of [".", "..", " \t", "x".repeat(4097)]) {
+    insertMessage.run(Buffer.from(id));
+    insertJob.run(Buffer.from(id));
+  }
+
+  const unicodeId = "é/文件😀�";
+  const replyId = `reply:${"x".repeat(4096)}`;
+  store.createMessage({ id: unicodeId, sender: "operator", recipient: "worker" });
+  store.createMessage({ id: replyId, sender: "operator", recipient: "worker", type: "reply" });
+  store.markMessageDelivered(replyId);
+  store.createJob({ id: unicodeId, kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  store.claimJob(unicodeId, "worker");
+
+  for (const idsOnly of [false, true]) {
+    const pending = store.getPendingWork("worker", 200, { idsOnly });
+    assert.equal(pending.messages.length, 2);
+    assert.equal(pending.jobs.length, 1);
+    assert.deepEqual(new Set(pending.messages.map(({ id }) => id)), new Set([unicodeId, replyId]));
+    assert.deepEqual(pending.jobs.map(({ id }) => id), [unicodeId]);
+  }
+  assert.deepEqual(store.getPendingMessages("worker", 1).map(({ id }) => id), [unicodeId]);
+  assert.ok(store.getMessages("worker", 3).some(({ payload }) => payload.body === "legacy message"));
+  assert.equal(store.db.prepare("SELECT count(*) AS count FROM jobs").get().count, 205);
+});
+
+test("pending recovery accepts Unicode IDs in UTF-16 databases", async (t) => {
+  for (const encoding of ["UTF-16le", "UTF-16be"]) await t.test(encoding, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-utf16-"));
+    const filename = path.join(root, "relay.db");
+    const initial = new DatabaseSync(filename);
+    initial.exec(`PRAGMA encoding = '${encoding}'; CREATE TABLE seed (id TEXT)`);
+    initial.close();
+    const store = new Store(filename);
+    t.after(async () => {
+      store.close();
+      await rm(root, { recursive: true, force: true });
+    });
+    store.createMessage({ id: "older", sender: "operator", recipient: "worker" });
+    store.db.prepare("UPDATE messages SET id = ?, created_at = ? WHERE id = 'older'")
+      .run("é\0suffix", "2000-01-01T00:00:00.000Z");
+    const validId = "é/文件😀�";
+    store.createMessage({ id: validId, sender: "operator", recipient: "worker" });
+
+    const pending = store.getPendingWork("worker", 1, { idsOnly: true });
+    assert.deepEqual(pending.messages, [{ id: validId }]);
   });
 });

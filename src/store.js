@@ -15,6 +15,9 @@ import {
   supportsCapability
 } from "./routing.js";
 
+const ADDRESSABLE_MESSAGE_ID = `relay_addressable_id(
+  id, CAST(id AS BLOB), CASE WHEN type = 'reply' THEN ${MAX_ENCODED_REPLY_ID_LENGTH} ELSE ${MAX_ENCODED_ID_LENGTH} END
+)`;
 const now = () => new Date().toISOString();
 
 export class Store {
@@ -92,6 +95,19 @@ export class Store {
     if (!jobColumns.some((column) => column.name === "claim_token")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN claim_token TEXT");
     }
+    const { encoding } = this.db.prepare("PRAGMA encoding").get();
+    const decoder = new TextDecoder(encoding, { fatal: true, ignoreBOM: true });
+    this.db.function("relay_addressable_id", { deterministic: true, directOnly: true }, (id, bytes, maxEncodedLength) => {
+      if (typeof id !== "string") return 0;
+      try {
+        // SQLite text reads can truncate NUL or replace undecodable bytes.
+        if (decoder.decode(bytes) !== id) return 0;
+        validateRecordId(id, "record id", maxEncodedLength);
+        return 1;
+      } catch {
+        return 0;
+      }
+    });
   }
 
   close() {
@@ -242,7 +258,7 @@ export class Store {
     validateAgentId(recipient, "recipient");
     const rows = this.db.prepare(`
       SELECT * FROM messages
-      WHERE recipient = ? AND status = 'queued'
+      WHERE recipient = ? AND status = 'queued' AND ${ADDRESSABLE_MESSAGE_ID}
       ORDER BY created_at ASC
       LIMIT ?
     `).all(recipient, normalizeLimit(limit));
@@ -255,13 +271,14 @@ export class Store {
     const columns = idsOnly ? "id" : "*";
     const messages = this.db.prepare(`
       SELECT ${columns} FROM messages
-      WHERE recipient = ? AND status IN ('queued', 'delivered')
+      WHERE recipient = ? AND status IN ('queued', 'delivered') AND ${ADDRESSABLE_MESSAGE_ID}
       ORDER BY created_at ASC
       LIMIT ?
     `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#message(row));
     const jobs = this.db.prepare(`
       SELECT ${columns} FROM jobs
       WHERE target_agent = ? AND status IN ('queued', 'running')
+        AND relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_ID_LENGTH})
       ORDER BY created_at ASC
       LIMIT ?
     `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#job(row));

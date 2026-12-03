@@ -3,6 +3,7 @@ import path from "node:path";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, readFile, stat } from "node:fs/promises";
 import { writePrivateFile } from "../src/files.js";
+import { validateAgentId } from "../src/identifiers.js";
 
 async function main() {
   const args = process.argv.slice(2);
@@ -56,8 +57,9 @@ async function main() {
   for (const name of ["NODE_BIN", "AGENT_RELAY_ROOT", "AGENT_RELAY_DATA", "AGENT_RELAY_LOG_DIR", "AGENT_RELAY_TOKEN_FILE"]) {
     if (names.has(name) && !path.isAbsolute(values[name])) throw new Error(`${name} must be an absolute path`);
   }
-  if (names.has("AGENT_ID") && /[/\\]/.test(values.AGENT_ID)) {
-    throw new Error("AGENT_ID must not contain path separators");
+  if (names.has("AGENT_ID")) {
+    validateAgentId(values.AGENT_ID, "AGENT_ID");
+    if (/[/\\]/.test(values.AGENT_ID)) throw new Error("AGENT_ID must not contain path separators");
   }
   for (const name of ["AGENT_RELAY_URL", "AGENT_RELAY_MONITOR_URL"]) {
     if (!names.has(name)) continue;

@@ -25,7 +25,11 @@ export async function backupDatabase({
   try {
     release = await acquireMutex(path.join(backupDir, ".backup-lock.sqlite"));
     const sourceIdentity = await stat(dbPath, { bigint: true });
-    if (sourceIdentity.size === 0n) throw new Error("source database file is empty");
+    source.exec("PRAGMA busy_timeout = 5000;");
+    if (sourceIdentity.size === 0n || source.prepare("PRAGMA page_count").get().page_count === 0) {
+      throw new Error("source database file is empty");
+    }
+    const sourceHasSchema = hasSchema(source);
     const destination = await stat(backupPath, { bigint: true }).catch((error) => {
       if (error.code !== "ENOENT") throw error;
       return null;
@@ -34,12 +38,11 @@ export async function backupDatabase({
     await cleanPartialBackups(backupDir, sourceIdentity);
     await writeFile(partialPath, "", { flag: "wx", mode: 0o600 });
     ownsPartial = true;
-    source.exec("PRAGMA busy_timeout = 5000;");
     source.exec(`VACUUM INTO '${escapeSqlString(partialPath)}'`);
     source.close();
     source = null;
 
-    const integrity = verifyIntegrity(partialPath);
+    const integrity = verifyIntegrity(partialPath, sourceHasSchema);
     if (integrity !== "ok") throw new Error(`backup integrity check failed: ${integrity}`);
     await chmod(partialPath, 0o600);
     await rename(partialPath, backupPath);
@@ -87,11 +90,19 @@ async function cleanPartialBackups(backupDir, sourceIdentity) {
   }
 }
 
-function verifyIntegrity(filename) {
+function hasSchema(database) {
+  return Boolean(database.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get());
+}
+
+function verifyIntegrity(filename, sourceHasSchema) {
   const database = new DatabaseSync(filename, { readOnly: true });
   try {
     const row = database.prepare("PRAGMA integrity_check").get();
-    return row?.integrity_check ?? "unknown";
+    const integrity = row?.integrity_check ?? "unknown";
+    if (integrity === "ok" && sourceHasSchema && !hasSchema(database)) {
+      throw new Error("backup has no schema after copying an initialized source");
+    }
+    return integrity;
   } finally {
     database.close();
   }
