@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { chmodSync } from "node:fs";
+import { sqliteFilename } from "./files.js";
 import {
   MAX_ENCODED_ID_LENGTH,
   MAX_ENCODED_REPLY_ID_LENGTH,
@@ -56,7 +57,7 @@ function effectiveAgentStatus(agent, cutoff) {
 
 export class Store {
   constructor(filename = "./data/agent-relay.db") {
-    this.db = new DatabaseSync(filename);
+    this.db = new DatabaseSync(sqliteFilename(filename));
     if (filename !== ":memory:") chmodSync(filename, 0o600);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");

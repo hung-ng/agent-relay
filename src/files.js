@@ -3,6 +3,16 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, fchmodSync, lstatSync, openSync } from "node:fs";
 import { mkdir, open, rename, unlink } from "node:fs/promises";
 
+export function sqliteFilename(filename) {
+  // Prefix literal paths that SQLite would interpret as a URI or an in-memory database.
+  if (typeof filename === "string" && filename.startsWith("file:")) return `./${filename}`;
+  if (Buffer.isBuffer(filename)) {
+    const name = filename.toString("latin1");
+    if (name.startsWith("file:") || name === ":memory:") return Buffer.concat([Buffer.from("./"), filename]);
+  }
+  return filename;
+}
+
 export function preparePrivateLockFile(filename, description) {
   let descriptor;
   try {

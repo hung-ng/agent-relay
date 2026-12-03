@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { chmod, lstat, mkdir, open, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { preparePrivateLockFile } from "../src/files.js";
+import { preparePrivateLockFile, sqliteFilename } from "../src/files.js";
 
 const execFileAsync = promisify(execFile);
 const BACKUP_FILENAME = /^agent-relay-\d{8}T\d{9}Z\.db$/;
@@ -30,7 +30,7 @@ export async function backupDatabase({
   try {
     release = acquireMutex(path.join(backupDir, ".backup-lock.sqlite"));
     const currentSource = await checkSourceForBackup(dbPath, sourceIdentity);
-    source = new DatabaseSync(dbPath, { readOnly: true });
+    source = new DatabaseSync(sqliteFilename(dbPath), { readOnly: true });
     source.exec("PRAGMA busy_timeout = 5000;");
     // The source can enter WAL mode between the header read and SQLite opening it.
     if (currentSource.nlink > 1n && source.prepare("PRAGMA journal_mode").get().journal_mode === "wal") {
@@ -44,7 +44,7 @@ export async function backupDatabase({
     const { backupPath, partialPath } = await findBackupPaths(backupDir, timestamp, sourceIdentity);
     await writeFile(partialPath, "", { flag: "wx", mode: 0o600 });
     ownedPartialPath = partialPath;
-    source.exec(`VACUUM INTO '${escapeSqlString(partialPath)}'`);
+    source.exec(`VACUUM INTO '${escapeSqlString(sqliteFilename(partialPath))}'`);
     source.close();
     source = null;
 
@@ -153,7 +153,7 @@ async function rejectHardLinkedWal(filename, identity) {
 
 function acquireMutex(filename) {
   preparePrivateLockFile(filename, "backup lock");
-  const database = new DatabaseSync(filename);
+  const database = new DatabaseSync(sqliteFilename(filename));
   try {
     database.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
   } catch (error) {
@@ -195,7 +195,7 @@ function hasSchema(database) {
 }
 
 function verifyIntegrity(filename, sourceHasSchema) {
-  const database = new DatabaseSync(filename, { readOnly: true });
+  const database = new DatabaseSync(sqliteFilename(filename), { readOnly: true });
   try {
     const row = database.prepare("PRAGMA integrity_check").get();
     const integrity = row?.integrity_check ?? "unknown";

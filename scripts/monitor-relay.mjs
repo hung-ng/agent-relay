@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { jsonExceedsDepth } from "../src/body.js";
 import { assertRelayCheck, normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "../src/http.js";
-import { preparePrivateLockFile, writePrivateFile } from "../src/files.js";
+import { preparePrivateLockFile, sqliteFilename, writePrivateFile } from "../src/files.js";
 
 const STATE_LOCK_TIMEOUT_MS = 5_000;
 const STATE_LOCK_RETRY_MS = 20;
@@ -125,7 +125,7 @@ async function withStateTransaction(stateFile, operation) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const filename = path.join(directory, `.${path.basename(stateFile)}.lock.sqlite`);
   preparePrivateLockFile(filename, "monitor state lock");
-  const database = new DatabaseSync(filename);
+  const database = new DatabaseSync(sqliteFilename(filename));
   try {
     database.exec("PRAGMA busy_timeout = 0");
     const deadline = performance.now() + STATE_LOCK_TIMEOUT_MS;

@@ -85,6 +85,89 @@ test("a backup rejects a missing source without creating an empty database", asy
   assert.deepEqual(await readdir(backupDir), []);
 });
 
+test("backups use literal filesystem names for relative paths beginning with file:", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-uri-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const [filename, value] of [["relay.db", 42], ["file:relay.db", 43]]) {
+    const database = new DatabaseSync(path.join(root, filename));
+    try {
+      database.exec("CREATE TABLE samples(value)");
+      database.prepare("INSERT INTO samples VALUES (?)").run(value);
+    } finally { database.close(); }
+  }
+  const alternateDirectory = path.join(root, "snapshots");
+  await mkdir(alternateDirectory);
+  const script = new URL("../scripts/backup-db.mjs", import.meta.url).href;
+  const childCode = `
+const { backupDatabase } = await import(process.argv[1]);
+const [source, backupDir, mode] = process.argv.slice(2);
+const dbPath = mode === "buffer" ? Buffer.from(source) : source;
+console.log(JSON.stringify(await backupDatabase({ dbPath, backupDir })));
+`;
+  const cases = [
+    ["destination directory", "relay.db", "file:snapshots", "string", 42],
+    ["source string", "file:relay.db", "backups-string", "string", 43],
+    ["source buffer", "file:relay.db", "backups-buffer", "buffer", 43]
+  ];
+  for (const [name, filename, backupDir, mode, expected] of cases) await t.test(name, async () => {
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", childCode, script, filename, backupDir, mode], {
+      cwd: root, encoding: "utf8", timeout: 5000
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    const result = JSON.parse(child.stdout);
+    assert.equal(result.integrity, "ok");
+    assert.equal(path.dirname(result.path), backupDir);
+    const snapshot = new DatabaseSync(path.join(root, result.path), { readOnly: true });
+    try { assert.equal(snapshot.prepare("SELECT value FROM samples").get().value, expected); }
+    finally { snapshot.close(); }
+    assert.deepEqual(await readdir(alternateDirectory), []);
+  });
+});
+
+test("relay startup reads and writes the configured literal database filename", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-store-uri-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const [name, id] of [["relay.db", "decoy@test"], ["file:relay.db", "literal@test"], [":memory:", "buffer@test"]]) {
+    const store = new Store(path.join(root, name));
+    try { store.registerAgent({ id, hostId: "test" }); }
+    finally { store.close(); }
+  }
+  const serverScript = new URL("../src/server.js", import.meta.url).href;
+  const storeScript = new URL("../src/store.js", import.meta.url).href;
+  const childCode = `
+const [serverScript, storeScript, filename, mode] = process.argv.slice(1);
+const { createServer } = await import(serverScript);
+const { Store } = await import(storeScript);
+const app = mode === "server" ? createServer({ dbPath: filename, token: "", previousToken: "" }) : null;
+const store = app?.store ?? new Store(Buffer.from(filename));
+try {
+  console.log(JSON.stringify(store.listAgents().map(({ id }) => id)));
+  store.registerAgent({ id: "new@test", hostId: "test" });
+} finally {
+  if (app) app.close();
+  else store.close();
+}
+`;
+  for (const [mode, filename, original] of [
+    ["server", "file:relay.db", "literal@test"],
+    ["store", ":memory:", "buffer@test"]
+  ]) await t.test(filename, async () => {
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", childCode, serverScript, storeScript, filename, mode], {
+      cwd: root, encoding: "utf8", timeout: 5000
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), [original]);
+    const persisted = new Store(path.join(root, filename));
+    try { assert.deepEqual(persisted.listAgents().map(({ id }) => id).sort(), [original, "new@test"].sort()); }
+    finally { persisted.close(); }
+  });
+  const decoy = new Store(path.join(root, "relay.db"));
+  try { assert.deepEqual(decoy.listAgents().map(({ id }) => id), ["decoy@test"]); }
+  finally { decoy.close(); }
+});
+
 test("a backup reads committed WAL rows through the source path or a symlink and rejects hard links", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-wal-alias-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -860,6 +943,46 @@ await assert.rejects(runMonitor({
   assert.equal((await stat(path.join(root, ".monitor-state.json.lock.sqlite"))).mode & 0o777, 0o600);
   const events = (await readFile(logFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(events.map(({ check_sequence, status }) => [check_sequence, status]), [[2, "ok"], [1, "error"]]);
+});
+
+test("monitors using relative and absolute file: state directories share a sequence", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-state-uri-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const alternateDirectory = path.join(root, "states");
+  const stateFile = "file:states/monitor-state.json";
+  await mkdir(alternateDirectory);
+  const script = new URL("../scripts/monitor-relay.mjs", import.meta.url).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+import path from "node:path";
+const { runMonitor } = await import(process.argv[1]);
+const stateFile = process.argv[2];
+const started = Promise.withResolvers();
+const resume = Promise.withResolvers();
+const options = {
+  baseUrl: "http://relay", expectedAgentId: "probe@test", expectedCapability: "network.probe",
+  token: "", tokenFile: "missing-token", logFile: "monitor.log"
+};
+const responses = (label, beforeAgent) => async (url) => {
+  if (new URL(url).pathname !== "/v1/agents") return Response.json({ ok: true, service: "agent-relay" });
+  await beforeAgent();
+  return Response.json({ agents: [{ id: "probe@test", status: "online", capabilities: ["network.probe"], metadata: { label } }] });
+};
+const older = runMonitor({ ...options, stateFile, fetchImpl: responses("older", async () => {
+  started.resolve();
+  await resume.promise;
+}) });
+await started.promise;
+await runMonitor({ ...options, stateFile: path.resolve(stateFile), fetchImpl: responses("newer", async () => {
+  resume.resolve();
+  await older;
+}) });
+`, script, stateFile], { cwd: root, encoding: "utf8", timeout: 5000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const state = JSON.parse(await readFile(path.join(root, stateFile), "utf8"));
+  assert.equal(state.agent.metadata.label, "newer");
+  assert.equal(state.check_sequence, 2);
+  assert.deepEqual(await readdir(alternateDirectory), []);
 });
 
 test("monitor appends its result when state sequencing is unavailable", async (t) => {

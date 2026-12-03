@@ -745,6 +745,49 @@ test("worker replays unfinished work after reconnecting", async (t) => {
   );
 });
 
+test("a burst of live jobs stays bounded and its overflow replays from SQLite", { timeout: 5000 }, async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+  });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(async () => { release.resolve(); await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const executions = [];
+  worker.runAgentTask = async ({ prompt }) => {
+    executions.push(prompt);
+    if (prompt === "running") {
+      started.resolve();
+      await release.promise;
+    }
+    return { stdout: prompt };
+  };
+  const submit = (id) => jsonRequest(app, "POST", "/v1/jobs", {
+    id, kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: id }
+  });
+
+  await worker.start();
+  await nextTurn();
+  await submit("running");
+  await started.promise;
+  const ids = Array.from({ length: 450 }, (_, index) => `burst-${index}`);
+  for (const id of ids) await submit(id);
+  await nextTurn();
+
+  assert.equal(worker.pendingWork.size, 400);
+  assert.equal(app.store.getJob(ids.at(-1)).status, "queued");
+  release.resolve();
+  await worker.drainPromise;
+  assert.equal(executions.length, 401);
+
+  await worker.reconcileWork();
+  await worker.drainPromise;
+  assert.deepEqual(new Set(executions), new Set(["running", ...ids]));
+  assert.equal(executions.length, 451);
+  assert.ok(ids.every((id) => app.store.getJob(id).status === "completed"));
+});
+
 test("a worker recovers from a reply ID collision and a lost reply receipt", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 9, 23) });
   const app = createServer({ dbPath: ":memory:", token: "" });
@@ -1140,6 +1183,45 @@ test("a missing result route does not discard an outcome for an active claim", a
   assert.equal(retryError?.status, 404);
   assert.equal(app.store.getJob(job.id).status, "completed");
   assert.equal(deliveries, 3);
+});
+
+test("normal replay keeps an outcome when an upgraded coordinator returns a null claim token", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  let claims = 0;
+  let deliveries = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const { pathname } = new URL(url);
+    if (pathname === "/v1/jobs/review/complete" && ++deliveries === 1) {
+      return Response.json({ error: "relay temporarily unavailable" }, { status: 503 });
+    }
+    const response = await relayFetch(url, options);
+    if (pathname !== "/v1/jobs/review/claim" || ++claims !== 1) return response;
+    const { job } = await response.json();
+    delete job.claim_token;
+    return Response.json({ job });
+  });
+  const execute = t.mock.method(worker, "runAgentTask", async () => ({ stdout: "result" }));
+  await worker.register();
+  const job = app.store.createJob({
+    id: "review", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "work" }
+  });
+  app.store.claimJob(job.id, worker.agentId, { withToken: false });
+
+  await assert.rejects(worker.handleJob(job), { status: 503 });
+  await worker.replayPending();
+  await worker.drainPromise;
+
+  assert.equal(execute.mock.callCount(), 1);
+  assert.equal(app.store.getJob(job.id).status, "completed");
+  assert.equal(app.store.getJob(job.id).attempts, 1);
+  assert.equal(claims, 2);
+  assert.equal(deliveries, 2);
 });
 
 test("a worker keeps its result when a successful HTTP response does not confirm the job outcome", async (t) => {

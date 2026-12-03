@@ -12,6 +12,8 @@ const MAX_ENCODED_OUTPUT = 256_000;
 const EVENT_CONNECT_TIMEOUT_MS = 30_000;
 const EVENT_IDLE_TIMEOUT_MS = 45_000;
 const MAX_EVENT_BUFFER = 2_097_152;
+const PENDING_BATCH_LIMIT = 200;
+const MAX_PENDING_WORK = PENDING_BATCH_LIMIT * 2;
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 const PROCESS_DRAIN_TIMEOUT_MS = 1_000;
 const FIRST_RECONNECT_DELAY_MS = 1_000;
@@ -171,8 +173,9 @@ export class Worker {
       if (active.attempts === Infinity) continue;
       try {
         const job = await this.readJobForRecovery(id);
-        if (job.status !== "running" || job.claimed_by !== this.agentId || job.attempts !== active.attempts
-            || (job.claim_token ?? null) !== (active.claimToken ?? null)) active.controller.abort();
+        if (job.status !== "running" || job.claimed_by !== this.agentId || !matchesJobAttempt(job, active)) {
+          active.controller.abort();
+        }
       } catch (error) {
         if (error.status === 404) active.controller.abort();
         else if (this.stopped) throw error;
@@ -198,8 +201,7 @@ export class Worker {
           return null;
         });
         if (this.activeJobs.has(id) || this.jobOutcomes.get(id) !== outcome) continue;
-        if (job?.status !== "running" || job.claimed_by !== this.agentId || job.attempts !== outcome.attempts
-            || (job.claim_token ?? null) !== (outcome.claimToken ?? null)) {
+        if (job?.status !== "running" || job.claimed_by !== this.agentId || !matchesJobAttempt(job, outcome)) {
           this.jobOutcomes.delete(id);
           continue;
         }
@@ -322,7 +324,7 @@ export class Worker {
   async readPending() {
     const replyableOnly = this.repliesToMessages ? "&replyable_only=1" : "";
     const pending = await this.request(
-      `/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=200&ids_only=1&include_job_state=1&supported_jobs_only=1${replyableOnly}`
+      `/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=${PENDING_BATCH_LIMIT}&ids_only=1&include_job_state=1&supported_jobs_only=1${replyableOnly}`
     );
     for (const message of pending.messages ?? []) this.enqueueWork("message", message);
     for (const job of pending.jobs ?? []) this.enqueueWork("job", job);
@@ -363,6 +365,8 @@ export class Worker {
         return;
       }
     }
+    // Work beyond the local queue capacity remains available through pending replay.
+    if (this.pendingWork.size >= MAX_PENDING_WORK) return;
     this.pendingWork.set(`${type}:${id}`, { type, item: { id } });
     this.startDrain();
   }
@@ -537,7 +541,7 @@ export class Worker {
       replayClaim = active.lastQueuedAttempt >= active.attempts;
       if (signal.aborted || replayClaim) return;
       let outcome = this.jobOutcomes.get(job.id);
-      if (outcome?.claimToken !== job.claim_token || outcome?.attempts !== job.attempts) outcome = null;
+      if (!outcome || !matchesJobAttempt(job, outcome)) outcome = null;
       if (!outcome) {
         let action = "complete";
         let body;
@@ -650,6 +654,10 @@ function formatMessageBody(payload) {
 function throwRecoveryErrors(errors) {
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1) throw new AggregateError(errors, errors.map((error) => error.message).join("\n"));
+}
+
+function matchesJobAttempt(job, { attempts, claimToken }) {
+  return job.attempts === attempts && (job.claim_token ?? null) === (claimToken ?? null);
 }
 
 export function agentTaskArgs(command, payload = {}) {
