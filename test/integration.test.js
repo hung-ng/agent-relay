@@ -1,15 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { request as httpRequest } from "node:http";
 import { createConnection } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { MAX_JSON_BYTES } from "../src/body.js";
 import { createServer } from "../src/server.js";
 import { Worker, runProcess } from "../src/worker.js";
 import { requestJson } from "../src/http.js";
 
-async function startRelay(t, { worker: startWorker = true, token = "integration-token", previousToken = "", workerToken = token } = {}) {
-  const app = createServer({ dbPath: ":memory:", token, previousToken });
+async function startRelay(t, {
+  worker: startWorker = true, token = "integration-token", previousToken = "", workerToken = token, dbPath = ":memory:"
+} = {}) {
+  const app = createServer({ dbPath, token, previousToken });
   const errors = [];
   let worker;
   t.after(async () => {
@@ -67,6 +73,9 @@ async function recordWorkerEvents(t, { app, serverUrl }) {
     signal: controller.signal
   });
   assert.equal(response.status, 200);
+  // Read the initial frame so fetch keeps the subscription alive during the receipt checks.
+  const { done } = await response.body.getReader().read();
+  assert.equal(done, false, "event stream closed before ready");
   return events;
 }
 
@@ -124,6 +133,57 @@ test("job receipt retries publish only genuine state transitions", async (t) => 
   await assert.rejects(post("retry", "fail", failure), { status: 409 });
   expected.push(["job.created", "retry"], ["job.created", "retry"]);
   assert.deepEqual(events, expected);
+});
+
+test("HTTP reads report SQLite contention and keep health checks responsive", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-http-read-lock-"));
+  const dbPath = path.join(root, "relay.db");
+  const { app, serverUrl, request } = await startRelay(t, { worker: false, dbPath });
+  const db = app.store.db;
+  db.exec("PRAGMA journal_mode = DELETE; PRAGMA busy_timeout = 150");
+  app.store.registerAgent({ id: "worker", hostId: "host" });
+  app.store.createJob({ id: "waiting", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  const writer = new DatabaseSync(dbPath);
+  t.after(async () => { writer.close(); await rm(root, { recursive: true, force: true }); });
+  writer.exec("BEGIN EXCLUSIVE");
+
+  const prepare = db.prepare.bind(db);
+  const busyTimeout = () => prepare("PRAGMA busy_timeout").get().timeout;
+  const waits = [];
+  t.mock.method(db, "prepare", (sql) => {
+    if (!sql.startsWith("PRAGMA")) waits.push(busyTimeout());
+    return prepare(sql);
+  });
+  const logged = t.mock.method(console, "error", () => {});
+  const routes = ["/readyz", "/v1/agents", "/v1/messages?agent_id=worker", "/v1/pending?agent_id=worker", "/v1/jobs/waiting"];
+  const headers = { authorization: "Bearer integration-token", "x-agent-id": "worker" };
+  const reads = Promise.all(routes.map(async (route) => {
+    const response = await fetch(serverUrl + route, { headers });
+    assert.equal(response.status, 503, route);
+    assert.equal(response.headers.get("Retry-After"), "1");
+    assert.deepEqual(await response.json(), { error: "database is busy" });
+  }));
+  const healthy = request("/healthz");
+  const [health] = await Promise.all([healthy, reads]);
+  assert.deepEqual(health, { ok: true, service: "agent-relay" });
+  assert.ok(waits.length >= routes.length);
+  assert.ok(waits.every((value) => value === 0));
+  assert.equal(busyTimeout(), 150);
+  await assert.rejects(request("/v1/pending?agent_id=worker", { headers: { "x-agent-id": "other" } }), { status: 403 });
+  assert.equal(logged.mock.callCount(), 0);
+
+  const message = { id: "after-lock", sender: "operator", recipient: "worker" };
+  await assert.rejects(request("/v1/messages", { method: "POST", body: message }), { status: 503, message: "database is busy" });
+  assert.equal(waits.at(-1), 150);
+  writer.exec("ROLLBACK");
+  assert.equal((await request("/v1/messages", { method: "POST", body: message })).message.id, message.id);
+  for (const route of routes) await request(route, { headers });
+  assert.equal(busyTimeout(), 150);
+
+  db.exec("DROP TABLE jobs");
+  await assert.rejects(request("/readyz"), { status: 500, message: "internal server error" });
+  assert.equal(logged.mock.callCount(), 1);
+  assert.equal(busyTimeout(), 150);
 });
 
 test("HTTP and MCP bound nesting before writes and return compact boundary records", { timeout: 10_000 }, async (t) => {

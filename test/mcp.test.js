@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { Store } from "../src/store.js";
 import { createMcpHandler } from "../src/mcp.js";
 import { createServer } from "../src/server.js";
@@ -229,16 +234,23 @@ test("MCP wait replays delivered messages until acknowledgement", async (t) => {
 });
 
 test("MCP stops polling when the client disconnects", async (t) => {
+  const lockError = Object.assign(new Error("database is locked"), { code: "ERR_SQLITE_ERROR", errcode: 5 });
   for (const [name, args, storeMethod, pending] of [
     ["wait_for_job", { job_id: "job" }, "getJob", { status: "queued" }],
-    ["wait_for_message", { agent_id: "worker" }, "getPendingMessages", []]
+    ["wait_for_message", { agent_id: "worker" }, "getPendingMessages", []],
+    ["wait_for_job", { job_id: "job" }, "getJob", lockError]
   ]) {
-    await t.test(name, { timeout: 1500 }, async () => {
+    await t.test(pending === lockError ? `${name} during a lock` : name, { timeout: 1500 }, async () => {
       const response = responseFor();
       let markPolled;
       const polled = new Promise((resolve) => { markPolled = resolve; });
       let reads = 0;
-      const store = { [storeMethod]() { reads += 1; markPolled(); return pending; } };
+      const store = { [storeMethod]() {
+        reads += 1;
+        markPolled();
+        if (pending === lockError) throw lockError;
+        return pending;
+      } };
       const request = requestFor({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
         name, arguments: { ...args, timeout_ms: 2000 }
       } });
@@ -252,6 +264,80 @@ test("MCP stops polling when the client disconnects", async (t) => {
       assert.equal(response.listenerCount("close"), 0);
     });
   }
+});
+
+test("MCP waits retry short SQLite locks without blocking the coordinator", async (t) => {
+  for (const [name, method, args, table] of [
+    ["wait_for_job", "getJob", { job_id: "job" }, "jobs"],
+    ["wait_for_message", "getPendingMessages", { agent_id: "worker" }, "messages"]
+  ]) await t.test(name, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-mcp-wait-"));
+    const filename = path.join(root, "relay.db");
+    const store = new Store(filename);
+    // A rollback-journal exclusive transaction blocks readers on the other connection.
+    store.db.exec("PRAGMA journal_mode = DELETE; PRAGMA busy_timeout = 150");
+    const job = store.createJob({ id: "job", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+    store.claimJob(job.id, "worker");
+    const completed = store.completeJob(job.id, { stdout: "done" });
+    const message = store.createMessage({ sender: "operator", recipient: "worker" });
+    const writer = new DatabaseSync(filename);
+    t.after(async () => { writer.close(); store.close(); await rm(root, { recursive: true, force: true }); });
+    writer.exec("BEGIN EXCLUSIVE");
+
+    const firstRead = Promise.withResolvers();
+    const read = store[method].bind(store);
+    t.mock.method(store, method, (...params) => {
+      try { return read(...params); }
+      finally { firstRead.resolve(); }
+    });
+    const waits = [];
+    const prepare = store.db.prepare.bind(store.db);
+    t.mock.method(store.db, "prepare", (sql) => {
+      if (sql.includes(`FROM ${table}`)) waits.push(prepare("PRAGMA busy_timeout").get().timeout);
+      return prepare(sql);
+    });
+    const response = responseFor();
+    const waiting = createMcpHandler({ store, publish() {} })(requestFor({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { ...args, timeout_ms: 1500 } }
+    }), response);
+    await firstRead.promise;
+    assert.equal(prepare("PRAGMA busy_timeout").get().timeout, 150);
+    writer.exec("ROLLBACK");
+    await waiting;
+
+    const { result } = JSON.parse(response.body);
+    assert.equal(result.isError, undefined, result.content[0].text);
+    assert.deepEqual(result.structuredContent, method === "getJob" ? completed : message);
+    assert.deepEqual(waits, [0, 0]);
+    assert.equal(prepare("PRAGMA busy_timeout").get().timeout, 150);
+  });
+});
+
+test("MCP waits report a lock at the deadline and other SQLite errors immediately", async (t) => {
+  for (const [errcode, retries] of [[517, true], [262, true], [1, false]]) await t.test(String(errcode), async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    t.mock.method(performance, "now", () => Date.now());
+    const failure = Object.assign(new Error("read failed"), { code: "ERR_SQLITE_ERROR", errcode });
+    let reads = 0;
+    const store = { getJob() { reads += 1; throw failure; } };
+    const response = responseFor();
+    const waiting = createMcpHandler({ store, publish() {} })(requestFor({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+        name: "wait_for_job", arguments: { job_id: "job", timeout_ms: 100 }
+      }
+    }), response);
+    await nextTurn();
+    assert.equal(reads, 1);
+    if (retries) {
+      t.mock.timers.tick(99);
+      await nextTurn();
+      assert.equal(response.body, undefined);
+      t.mock.timers.tick(1);
+    }
+    await waiting;
+    assert.equal(reads, retries ? 2 : 1);
+    assert.deepEqual(JSON.parse(response.body).result, { isError: true, content: [{ type: "text", text: "read failed" }] });
+  });
 });
 
 test("MCP returns an execution error when a valid dispatch has no target", async (t) => {

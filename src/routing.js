@@ -1,7 +1,9 @@
 import { validateIdentifier } from "./identifiers.js";
 
 export function messageTypeExpectsReply(type) {
-  return ["message", "request", "task"].includes(type);
+  if (typeof type !== "string") return false;
+  // Older SQLite drivers exposed only the prefix before a NUL in a stored type.
+  return ["message", "request", "task"].includes(type.split("\0", 1)[0]);
 }
 
 export function normalizeJobPayload({ kind, payload, sourceHost = null, targetHost = null }) {

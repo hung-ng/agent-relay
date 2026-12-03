@@ -30,6 +30,8 @@ const AGENT_CAPABILITIES = `CASE WHEN ${readableTextSql("capabilities")} THEN ca
 const AGENT_COLUMNS = `id, host_id, kind, ${AGENT_CAPABILITIES},
   CASE WHEN ${readableTextSql("metadata")} THEN metadata END AS metadata, status, last_seen, created_at`;
 const DATABASE_BUSY_TIMEOUT_MS = 5_000;
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
 const WAL_STARTUP_RETRY_MS = 20;
 const now = () => new Date().toISOString();
 const AGENT_STALE_AGE_MS = 45_000;
@@ -62,6 +64,13 @@ function effectiveAgentStatus(agent, cutoff) {
   return agent.status === "online" && agent.last_seen < cutoff ? "offline" : agent.status;
 }
 
+export function isSqliteLockError(error) {
+  if (error?.code !== "ERR_SQLITE_ERROR") return false;
+  // Extended SQLite result codes put the primary code in the low byte.
+  const code = error.errcode & 0xff;
+  return code === SQLITE_BUSY || code === SQLITE_LOCKED;
+}
+
 function openStoreDatabase(filename) {
   const db = new DatabaseSync(sqliteFilename(filename));
   try {
@@ -75,9 +84,8 @@ function openStoreDatabase(filename) {
         db.exec("PRAGMA journal_mode = WAL;");
         break;
       } catch (error) {
-        const code = error.errcode & 0xff;
         const remaining = deadline - performance.now();
-        if (error.code !== "ERR_SQLITE_ERROR" || (code !== 5 && code !== 6) || remaining <= 0) throw error;
+        if (!isSqliteLockError(error) || remaining <= 0) throw error;
         Atomics.wait(sleeper, 0, 0, Math.min(remaining, WAL_STARTUP_RETRY_MS));
       }
     }
@@ -185,7 +193,7 @@ export class Store {
     this.db.function("relay_addressable_agent_id", options, (id, bytes) => {
       return addressable(id, bytes, validateAgentId);
     });
-    // The callback reads legacy text the same way message delivery does, including truncation at NUL.
+    // Use the same legacy type classification for replay and delivery on every runtime.
     this.db.function("relay_message_type_expects_reply", options, (type) => Number(messageTypeExpectsReply(type)));
     this.db.function("relay_readable_json", options, (value) => Number(tryParseJson(value) !== undefined));
     // Each row in a pending batch uses the same agent capability list.
@@ -332,22 +340,27 @@ export class Store {
   }
 
   refreshStaleJobs({ waitForLock = true, notify = false } = {}) {
-    const timeout = waitForLock ? 0 : this.db.prepare("PRAGMA busy_timeout").get().timeout;
     const previousClaimants = notify && this.onRecoveredJob ? new Map() : null;
-    let recovered;
-    if (timeout) this.db.exec("PRAGMA busy_timeout = 0");
-    try {
+    const recovered = this.withLockWait(waitForLock, () => {
       this.markStale();
-      recovered = previousClaimants
+      return previousClaimants
         ? this.#withWriteTransaction(() => this.#requeueJobs(now(), undefined, previousClaimants))
         : this.requeueStaleJobs();
-    } finally {
-      if (timeout) this.db.exec(`PRAGMA busy_timeout = ${timeout}`);
-    }
+    });
     if (previousClaimants) {
       for (const job of recovered) this.onRecoveredJob(job, previousClaimants.get(job.id));
     }
     return recovered;
+  }
+
+  withLockWait(waitForLock, operation) {
+    if (waitForLock) return operation();
+    const timeout = this.db.prepare("PRAGMA busy_timeout").get().timeout;
+    if (!timeout) return operation();
+    // The operation runs synchronously on this connection while its busy timeout is disabled.
+    this.db.exec("PRAGMA busy_timeout = 0");
+    try { return operation(); }
+    finally { this.db.exec(`PRAGMA busy_timeout = ${timeout}`); }
   }
 
   requeueStaleJobs() {
@@ -445,20 +458,23 @@ export class Store {
     return rows.map((row) => this.#message(row));
   }
 
-  getPendingMessages(recipient, limit = 50) {
+  getPendingMessages(recipient, limit = 50, { waitForLock = true } = {}) {
     validateAgentId(recipient, "recipient");
     const pendingQueries = ["queued", "delivered"].map((status) => `
       SELECT *, rowid AS pending_rowid FROM messages
       WHERE recipient = :recipient AND status = '${status}' AND ${ADDRESSABLE_MESSAGE_ID}
         AND ${readableJsonSql("payload")}
     `);
-    const pending = this.db.prepare(`
-      ${pendingQueries.join("UNION ALL")}
-      ORDER BY created_at ASC, pending_rowid ASC
-      LIMIT :limit
-    `);
-    pending.setReadBigInts(true);
-    return pending.all({ recipient, limit: normalizeLimit(limit) }).map((row) => this.#message(row));
+    const rows = this.withLockWait(waitForLock, () => {
+      const pending = this.db.prepare(`
+        ${pendingQueries.join("UNION ALL")}
+        ORDER BY created_at ASC, pending_rowid ASC
+        LIMIT :limit
+      `);
+      pending.setReadBigInts(true);
+      return pending.all({ recipient, limit: normalizeLimit(limit) });
+    });
+    return rows.map((row) => this.#message(row));
   }
 
   getPendingWork(agentId, limit = 50, {
@@ -585,9 +601,9 @@ export class Store {
     return this.getJob(jobId);
   }
 
-  getJob(id) {
+  getJob(id, { waitForLock = true } = {}) {
     validateRecordId(id, "job id");
-    const row = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+    const row = this.withLockWait(waitForLock, () => this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(id));
     return row ? this.#job(row) : null;
   }
 

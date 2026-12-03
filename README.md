@@ -14,6 +14,8 @@ npm start -- --host 127.0.0.1 --port 8787
 
 Set `AGENT_RELAY_TOKEN` before allowing network access. Keep remote workers behind Tailscale or another private HTTPS network. The relay assumes trusted workers under one operator.
 
+The `/healthz` endpoint checks that the coordinator is running. The `/readyz` endpoint checks that the database can be read. Readiness and other database-backed HTTP GET requests report lock contention promptly with HTTP 503 and a one-second `Retry-After` hint.
+
 JSON request bodies are limited to 1 MiB and 128 nested objects or arrays, including the root object. They require valid UTF-8. The HTTP and MCP endpoints reject malformed encoding or excessive nesting with HTTP 400 before storing messages or jobs. Braces and brackets inside strings do not count toward the nesting limit. Older records with deeper JSON remain readable. The CLI prints those jobs as compact JSON.
 
 Message and job IDs are trimmed at creation and limited to 4096 characters after `encodeURIComponent`. Reply message IDs allow 4104 characters to fit the generated `reply:` prefix. IDs cannot be `.` or `..`, contain NUL, or contain unpaired Unicode surrogates. Agent identities and sender, recipient, and requester references must also roundtrip the `X-Agent-Id` header without changes, so they require Latin-1 characters, no ASCII control characters, and no leading or trailing spaces. Hosts and conversation IDs cannot contain NUL or unpaired surrogates. Message bodies and job payload text retain their Unicode support.
@@ -92,6 +94,8 @@ The MCP tools are:
 - `run_probe`
 - `get_job`
 - `wait_for_job`
+
+`wait_for_message` and `wait_for_job` retry temporary SQLite lock errors within the requested timeout. If the final read is still locked, the tool reports the lock error.
 
 Agents identify themselves with stable names such as `claude@macbook` or `codex@mac-mini`. A host can run several agents.
 

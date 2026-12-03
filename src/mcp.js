@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
 import { sendJson, stringifyRelayJson } from "./http.js";
+import { isSqliteLockError } from "./store.js";
 
 const SERVER_INFO = {
   name: "agent-relay",
@@ -304,7 +305,7 @@ function validateToolArguments(name, args) {
 function waitForJob(store, id, timeoutMs, signal) {
   return pollUntil({
     read: () => {
-      const job = store.getJob(id);
+      const job = store.getJob(id, { waitForLock: false });
       if (!job) throw new Error(`job not found: ${id}`);
       return job;
     },
@@ -316,7 +317,7 @@ function waitForJob(store, id, timeoutMs, signal) {
 
 function waitForMessage(store, agentId, timeoutMs, signal) {
   return pollUntil({
-    read: () => store.getPendingMessages(agentId, 1)[0] ?? null,
+    read: () => store.getPendingMessages(agentId, 1, { waitForLock: false })[0] ?? null,
     ready: Boolean,
     timeoutMs,
     signal
@@ -327,9 +328,19 @@ async function pollUntil({ read, ready, timeoutMs = 10000, signal }) {
   const deadline = performance.now() + timeoutMs;
   while (true) {
     signal.throwIfAborted();
-    const value = read();
+    let value;
+    let lockError;
+    try { value = read(); }
+    catch (error) {
+      if (!isSqliteLockError(error)) throw error;
+      lockError = error;
+    }
     const remaining = deadline - performance.now();
-    if (ready(value) || remaining <= 0) return value;
+    if (remaining <= 0) {
+      if (lockError) throw lockError;
+      return value;
+    }
+    if (!lockError && ready(value)) return value;
     await delay(Math.min(100, Math.ceil(remaining)), undefined, { signal });
   }
 }

@@ -2,15 +2,13 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { Store } from "./store.js";
+import { isSqliteLockError, Store } from "./store.js";
 import { createMcpHandler } from "./mcp.js";
 import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
 import { sendJson, stringifyRelayJson } from "./http.js";
 
 const MAX_EVENT_QUEUE_BYTES = 2_097_152;
-const SQLITE_BUSY = 5;
-const SQLITE_LOCKED = 6;
 
 export function createServer({
   dbPath = "./data/agent-relay.db",
@@ -55,7 +53,7 @@ export function createServer({
         return sendJson(response, 200, { ok: true, service: "agent-relay" });
       }
       if (url.pathname === "/readyz" && request.method === "GET") {
-        store.checkReady();
+        store.withLockWait(false, () => store.checkReady());
         return sendJson(response, 200, { ok: true, service: "agent-relay" });
       }
       if (url.pathname === "/mcp") {
@@ -71,7 +69,8 @@ export function createServer({
         return openEvents(agentId, request, response, { compact });
       }
       if (url.pathname === "/v1/agents" && request.method === "GET") {
-        return sendJson(response, 200, { agents: store.listAgents() });
+        const agents = store.withLockWait(false, () => store.listAgents());
+        return sendJson(response, 200, { agents });
       }
       if (url.pathname === "/v1/agents/register" && request.method === "POST") {
         const body = await readJsonBody(request);
@@ -115,7 +114,8 @@ export function createServer({
       if (url.pathname === "/v1/messages" && request.method === "GET") {
         const recipient = url.searchParams.get("agent_id");
         if (!recipient) return sendJson(response, 400, { error: "agent_id is required" });
-        return sendJson(response, 200, { messages: store.getMessages(recipient, url.searchParams.get("limit")) });
+        const messages = store.withLockWait(false, () => store.getMessages(recipient, url.searchParams.get("limit")));
+        return sendJson(response, 200, { messages });
       }
       if (url.pathname === "/v1/pending" && request.method === "GET") {
         const agentId = url.searchParams.get("agent_id");
@@ -131,9 +131,10 @@ export function createServer({
         const pagination = url.searchParams.get("paged") === "1" ? {
           messagesAfter: url.searchParams.get("messages_after"), jobsAfter: url.searchParams.get("jobs_after")
         } : null;
-        return sendJson(response, 200, store.getPendingWork(agentId, limit, {
+        const pending = store.withLockWait(false, () => store.getPendingWork(agentId, limit, {
           idsOnly, includeJobState, replyableOnly, supportedJobsOnly, pagination
         }));
+        return sendJson(response, 200, pending);
       }
       const messageAction = url.pathname.match(/^\/v1\/messages\/([^/]+)\/(ack|deliver)$/);
       if (messageAction && request.method === "POST") {
@@ -157,7 +158,7 @@ export function createServer({
       }
       const jobRoute = url.pathname.match(/^\/v1\/jobs\/([^/]+)$/);
       if (jobRoute && request.method === "GET") {
-        const job = store.getJob(decodeURIComponent(jobRoute[1]));
+        const job = store.getJob(decodeURIComponent(jobRoute[1]), { waitForLock: false });
         return job ? sendJson(response, 200, { job }) : sendJson(response, 404, { error: "job not found" });
       }
       const jobClaim = url.pathname.match(/^\/v1\/jobs\/([^/]+)\/claim$/);
@@ -199,6 +200,9 @@ export function createServer({
       }
       return sendJson(response, 404, { error: "not found" });
     } catch (error) {
+      if (isSqliteLockError(error)) {
+        return sendJson(response, 503, { error: "database is busy" }, { "retry-after": "1" });
+      }
       const status = error instanceof URIError ? 400
         : Number.isInteger(error.status) && error.status >= 400 && error.status < 500 ? error.status : 500;
       if (status === 500) console.error(error);
@@ -217,10 +221,7 @@ export function createServer({
     try {
       store.refreshStaleJobs({ waitForLock: false, notify: true });
     } catch (error) {
-      if (error?.code !== "ERR_SQLITE_ERROR") throw error;
-      // Extended SQLite result codes put the primary code in the low byte.
-      const code = error.errcode & 0xff;
-      if (code !== SQLITE_BUSY && code !== SQLITE_LOCKED) throw error;
+      if (!isSqliteLockError(error)) throw error;
     }
   }, 15000);
 
