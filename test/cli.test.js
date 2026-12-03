@@ -198,6 +198,73 @@ test("permanent job status errors and single-shot requests do not retry", async 
   });
 });
 
+test("task options without values fail before contacting the relay", async (t) => {
+  const cases = [
+    ["prompt", ["--target-agent", "worker", "--prompt", "--wait-ms", "0"]],
+    ["job-id", ["cancel", "--job-id"]],
+    ["id", ["status", "--id"]],
+    ["requested-by", ["cancel", "--job-id", "job", "--requested-by"]],
+    ["wait-ms", ["wait", "--job-id", "job", "--wait-ms"]],
+    ["token", ["status", "--job-id", "job", "--token"]]
+  ];
+  for (const [flag, args] of cases) await t.test(flag, async (t) => {
+    const previousExitCode = process.exitCode;
+    t.after(() => { process.exitCode = previousExitCode; });
+    const output = t.mock.method(console, "log", () => {});
+    const diagnostics = t.mock.method(console, "error", () => {});
+    const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ job: { id: "job", status: "completed" } }));
+
+    await main(["task", ...args, "--server", "http://relay"]);
+
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(output.mock.callCount(), 0);
+    assert.equal(process.exitCode, 2);
+    assert.equal(diagnostics.mock.calls[0].arguments[0], `--${flag} requires a value`);
+  });
+});
+
+test("task options preserve explicit strings and dash-leading values", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  t.mock.method(console, "log", () => {});
+  const diagnostics = t.mock.method(console, "error", () => {});
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ job: { id: "true", status: "queued" } }));
+
+  await main(["task", "--server=http://relay", "--target-agent=worker", "--id=true", "--prompt=--literal", "--wait-ms=0", "--token="]);
+
+  assert.equal(fetch.mock.callCount(), 1);
+  const [, { body, headers }] = fetch.mock.calls[0].arguments;
+  assert.equal(JSON.parse(body).id, "true");
+  assert.equal(JSON.parse(body).payload.prompt, "--literal");
+  assert.equal(headers.authorization, undefined);
+  assert.equal(diagnostics.mock.callCount(), 0);
+  assert.equal(process.exitCode, previousExitCode);
+});
+
+test("task status accepts an explicit empty token override", async (t) => {
+  const previousToken = process.env.AGENT_RELAY_TOKEN;
+  t.after(() => {
+    if (previousToken === undefined) delete process.env.AGENT_RELAY_TOKEN;
+    else process.env.AGENT_RELAY_TOKEN = previousToken;
+  });
+  process.env.AGENT_RELAY_TOKEN = "configured-token";
+
+  for (const token of [["--token="], ["--token", ""]]) await t.test(token.length === 1 ? "inline" : "separate", async (t) => {
+    const previousExitCode = process.exitCode;
+    t.after(() => { process.exitCode = previousExitCode; });
+    t.mock.method(console, "log", () => {});
+    const diagnostics = t.mock.method(console, "error", () => {});
+    const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ job: { id: "job", status: "completed" } }));
+
+    await main(["task", "status", "--server", "http://relay", "--job-id", "job", "--token=first", ...token]);
+
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(fetch.mock.calls[0].arguments[1].headers.authorization, undefined);
+    assert.equal(diagnostics.mock.callCount(), 0);
+    assert.equal(process.exitCode, previousExitCode);
+  });
+});
+
 test("argument parsing does not consume the next flag", () => {
   assert.deepEqual(parseArgs(["--verbose", "--port", "8787", "--host=localhost"]), {
     verbose: true,

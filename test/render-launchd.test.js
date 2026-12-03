@@ -62,6 +62,12 @@ async function mode(filename) {
   return (await stat(filename)).mode & 0o777;
 }
 
+function parseWorkerArguments(content) {
+  const programArguments = content.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)[1];
+  const args = [...programArguments.matchAll(/<string>(.*?)<\/string>/g)].map((match) => match[1]);
+  return parseArgs(args.slice(3));
+}
+
 for (const template of ["server", "worker", "monitor", "backup"]) {
   test(`CLI renders the ${template} template and prepares private directories`, async (t) => {
     const context = await fixture(t);
@@ -85,15 +91,24 @@ test("the rendered worker passes flag-like identities, kinds, and capabilities a
   succeeded(render(context, "worker", {
     AGENT_ID: "--worker", HOST_ID: "--host-name", AGENT_KIND: "--agent=other", AGENT_CAPABILITIES: "--custom"
   }));
-  const content = await readFile(context.output, "utf8");
-  const programArguments = content.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)[1];
-  const args = [...programArguments.matchAll(/<string>(.*?)<\/string>/g)].map((match) => match[1]);
-  const parsed = parseArgs(args.slice(3));
+  const parsed = parseWorkerArguments(await readFile(context.output, "utf8"));
   assert.equal(parsed.server, context.env.AGENT_RELAY_URL);
   assert.equal(parsed.agent, "--worker");
   assert.equal(parsed.host, "--host-name");
   assert.equal(parsed.kind, "--agent=other");
   assert.equal(parsed.capabilities, "--custom");
+});
+
+test("the rendered worker defaults capabilities for its configured kind", async (t) => {
+  const context = await fixture(t);
+  for (const [kind, capability] of [["probe", "network.probe"], ["claude", "agent.task"], ["codex", "agent.task"]]) {
+    await t.test(kind, async () => {
+      succeeded(render(context, "worker", { AGENT_KIND: kind }));
+      const parsed = parseWorkerArguments(await readFile(context.output, "utf8"));
+      assert.equal(parsed.kind, kind);
+      assert.equal(parsed.capabilities, capability);
+    });
+  }
 });
 
 test("CLI prepares the monitor's data log directory when launchd logs use another directory", async (t) => {

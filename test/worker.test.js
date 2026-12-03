@@ -125,6 +125,7 @@ test("agent workers turn requests into replies", async () => {
   };
   worker.request = async (path, options = {}) => {
     calls.push({ path, options });
+    if (path === "/v1/messages") return { message: { ...options.body, status: "queued" } };
     return path.endsWith("/deliver?replyable_only=1") ? { message } : {};
   };
   worker.runAgentTask = async ({ prompt }) => ({ command: "claude", stdout: `answer: ${prompt}`, stderr: "", code: 0 });
@@ -198,7 +199,10 @@ test("a failed acknowledgement resends the original reply without rerunning the 
   worker.request = async (route, options) => {
     if (route.endsWith("/deliver?replyable_only=1")) return { message };
     if (route.endsWith("/ack") && acknowledgements++ === 0) throw new Error("acknowledgement lost");
-    if (route === "/v1/messages") replies.push(options.body);
+    if (route === "/v1/messages") {
+      replies.push(options.body);
+      return { message: { ...options.body, status: "queued" } };
+    }
     return {};
   };
   worker.runAgentTask = async () => ({ stdout: String(++executions) });
@@ -208,6 +212,36 @@ test("a failed acknowledgement resends the original reply without rerunning the 
   assert.equal(replies.length, 2);
   assert.deepEqual(replies[0], replies[1]);
   assert.equal(worker.messageReplies.size, 0);
+});
+
+test("an unconfirmed reply receipt leaves the request and cached reply pending", async () => {
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", logger: { log() {} } });
+  const message = { id: "message", sender: "operator", recipient: "worker", status: "delivered", type: "request", payload: { body: "work" } };
+  let acknowledgements = 0;
+  const replies = [];
+  worker.request = async (route, options) => {
+    if (route.endsWith("/deliver?replyable_only=1")) return { message };
+    if (route === "/v1/messages") {
+      replies.push(options.body);
+      if (replies.length === 1) return {};
+      return { message: { ...options.body, status: "queued" } };
+    }
+    if (route.endsWith("/ack")) acknowledgements += 1;
+    return {};
+  };
+  let executions = 0;
+  worker.runAgentTask = async () => ({ stdout: String(++executions) });
+
+  await assert.rejects(worker.handleMessage(message), /did not confirm the stored reply/);
+  assert.equal(acknowledgements, 0);
+  assert.equal(worker.messageReplies.get(message.id), replies[0]);
+
+  await worker.handleMessage(message);
+
+  assert.equal(acknowledgements, 1);
+  assert.equal(replies.length, 2);
+  assert.equal(replies[1], replies[0]);
+  assert.equal(executions, 1);
 });
 
 test("the event reader handles cancellation while a job is still running", async (t) => {

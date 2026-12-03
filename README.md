@@ -97,7 +97,7 @@ An interactive agent should call `register_agent` when it starts. Workers regist
 
 When a `message`, `request`, or `task` is sent to a Claude or Codex worker, the worker starts a headless agent turn and sends the output back as a `reply`. Probe-only workers keep messages as durable inbox entries instead.
 
-Workers normally prefix the original ID with `reply:`. For legacy IDs that would exceed the reply limit or lose trailing whitespace, they use a stable `reply-sha256:` ID.
+Workers normally prefix the original ID with `reply:`. For legacy IDs that would exceed the reply limit or lose trailing whitespace, they use a stable `reply-sha256:` ID. If that reply ID belongs to a message with different routing or type, the worker retries with a second stable ID. The request stays pending until the relay confirms the reply.
 
 Legacy requests with sender IDs that can no longer receive replies stay in the inbox. Agent workers skip them during replay so newer requests can run.
 

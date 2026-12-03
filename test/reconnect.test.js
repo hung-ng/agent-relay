@@ -427,6 +427,49 @@ test("worker replays unfinished work after reconnecting", async (t) => {
   );
 });
 
+test("a worker recovers from a reply ID collision and a lost reply receipt", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 9, 23) });
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex",
+    logger: { log() {}, error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  let posts = 0;
+  mockTransport(t, app, (route) => route === "/v1/messages" && ++posts === 2 ? Infinity : 0);
+  let executions = 0;
+  worker.runAgentTask = async () => {
+    executions += 1;
+    return { stdout: "review result" };
+  };
+  const collision = app.store.createMessage({ id: "reply:review-42", sender: "operator", recipient: "other" });
+  const message = app.store.createMessage({
+    id: "review-42", sender: "operator", recipient: "worker", type: "request",
+    conversationId: "review", payload: { body: "review this" }
+  });
+
+  const completion = worker.handleMessage(message).then(() => null, (error) => error);
+  await nextTurn();
+  await advanceTime(t, 30_000);
+  assert.match((await completion)?.message ?? "", /request timed out/);
+
+  assert.equal(app.store.getMessage(message.id).status, "delivered");
+  const [reply] = app.store.getMessages("operator");
+  assert.match(reply.id, /^reply-sha256:[a-f0-9]{64}$/);
+  assert.equal(reply.payload.body, "review result");
+  assert.equal(reply.conversation_id, "review");
+  assert.equal(worker.messageReplies.get(message.id).id, reply.id);
+
+  await worker.handleMessage(message);
+
+  assert.equal(app.store.getMessage(message.id).status, "acknowledged");
+  assert.deepEqual(app.store.getMessages("operator"), [reply]);
+  assert.deepEqual(app.store.getMessage(collision.id), collision);
+  assert.equal(executions, 1);
+  assert.equal(posts, 3);
+  assert.equal(worker.messageReplies.size, 0);
+});
+
 test("worker replay skips jobs for capabilities it no longer advertises", async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "" });
   const worker = new Worker({

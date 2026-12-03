@@ -5,6 +5,7 @@ import { access, lstat, mkdir, readFile, stat } from "node:fs/promises";
 import { writePrivateFile } from "../src/files.js";
 import { normalizeRelayBaseUrl } from "../src/http.js";
 import { validateAgentId } from "../src/identifiers.js";
+import { defaultWorkerCapabilities } from "../src/routing.js";
 
 async function main() {
   const args = process.argv.slice(2);
@@ -18,6 +19,7 @@ async function main() {
   const root = process.env.AGENT_RELAY_ROOT;
   const data = process.env.AGENT_RELAY_DATA ?? (root ? path.join(root, "data") : undefined);
   const logDir = process.env.AGENT_RELAY_LOG_DIR ?? (data ? path.join(data, "logs") : undefined);
+  const agentKind = process.env.AGENT_KIND ?? "probe";
   const values = {
     NODE_BIN: process.env.NODE_BIN ?? process.execPath,
     AGENT_RELAY_PATH: process.env.AGENT_RELAY_PATH ?? process.env.PATH ?? "/usr/bin:/bin",
@@ -37,8 +39,8 @@ async function main() {
     AGENT_RELAY_BACKUP_RETENTION: process.env.AGENT_RELAY_BACKUP_RETENTION ?? "7",
     AGENT_ID: process.env.AGENT_ID,
     HOST_ID: process.env.HOST_ID,
-    AGENT_KIND: process.env.AGENT_KIND ?? "probe",
-    AGENT_CAPABILITIES: process.env.AGENT_CAPABILITIES ?? "network.probe"
+    AGENT_KIND: agentKind,
+    AGENT_CAPABILITIES: process.env.AGENT_CAPABILITIES ?? defaultWorkerCapabilities(agentKind).join(",")
   };
 
   const template = await readFile(templatePath, "utf8");

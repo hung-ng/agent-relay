@@ -49,3 +49,7 @@ export function normalizeMetadata(metadata) {
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+
+export function defaultWorkerCapabilities(kind) {
+  return kind === "probe" ? ["network.probe"] : ["agent.task"];
+}

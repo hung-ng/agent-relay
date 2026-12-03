@@ -350,23 +350,44 @@ export class Worker {
           }
           reply = {
             id: replyIdForMessage(id), sender: this.agentId, recipient: message.sender, type: "reply",
-            conversation_id: message.conversation_id, payload
+            conversation_id: message.conversation_id ?? null, payload
           };
           this.messageReplies.set(id, reply);
         }
-        try { await this.request("/v1/messages", { method: "POST", body: reply }); }
-        catch (error) {
-          if (![400, 413, 422].includes(error.status)) throw error;
-          const failure = `worker could not deliver its reply: HTTP ${error.status}`;
-          reply = { ...reply, payload: { body: failure, error: failure } };
-          this.messageReplies.set(id, reply);
-          await this.request("/v1/messages", { method: "POST", body: reply });
-        }
+        await this.deliverMessageReply(id, reply);
       }
       await this.request(`${route}/ack`, { method: "POST" });
       this.messageReplies.delete(id);
     } finally {
       this.activeMessages.delete(id);
+    }
+  }
+
+  async deliverMessageReply(id, reply) {
+    for (;;) {
+      let receipt;
+      try {
+        receipt = await this.request("/v1/messages", { method: "POST", body: reply });
+      } catch (error) {
+        if (![400, 413, 422].includes(error.status)) throw error;
+        const failure = `worker could not deliver its reply: HTTP ${error.status}`;
+        reply = { ...reply, payload: { body: failure, error: failure } };
+        this.messageReplies.set(id, reply);
+        receipt = await this.request("/v1/messages", { method: "POST", body: reply });
+      }
+      const stored = receipt?.message;
+      if (stored?.id !== reply.id || typeof stored.sender !== "string" || typeof stored.recipient !== "string"
+          || typeof stored.type !== "string" || (stored.conversation_id !== null && typeof stored.conversation_id !== "string")
+          || !Object.hasOwn(stored, "payload")) {
+        throw new Error("relay did not confirm the stored reply");
+      }
+      if (stored.sender === reply.sender && stored.recipient === reply.recipient
+          && stored.type === reply.type && stored.conversation_id === reply.conversation_id) return;
+
+      const alternateId = replyIdForMessage(id, { alternate: true });
+      if (reply.id === alternateId) throw new Error("both reply IDs belong to other messages");
+      reply = { ...reply, id: alternateId };
+      this.messageReplies.set(id, reply);
     }
   }
 

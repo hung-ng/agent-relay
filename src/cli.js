@@ -4,6 +4,7 @@ import process from "node:process";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { defaultWorkerCapabilities } from "./routing.js";
 import { createServer } from "./server.js";
 import { Worker } from "./worker.js";
 import { buildTaskPayload, listWorkflows } from "./workflows.js";
@@ -14,6 +15,12 @@ const RETRYABLE_POLL_TRANSPORT_ERRORS = new Set([
   "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT",
   "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET"
 ]);
+const TASK_ACTION_VALUE_FLAGS = {
+  run: ["requested-by", "target-agent", "source-host", "target-host", "workflow", "prompt", "cwd", "max-attempts", "wait-ms"],
+  status: ["job-id"],
+  wait: ["job-id", "wait-ms"],
+  cancel: ["job-id", "requested-by"]
+};
 
 export async function main(argv = process.argv.slice(2)) {
   const [command = "help", ...rawArgs] = argv;
@@ -85,7 +92,7 @@ async function runWorker(options) {
   const configuredCapabilities = options.capabilities ?? process.env.AGENT_CAPABILITIES;
   const capabilities = configuredCapabilities
     ? configuredCapabilities.split(",").map((value) => value.trim()).filter(Boolean)
-    : (kind === "probe" ? ["network.probe"] : ["agent.task"]);
+    : defaultWorkerCapabilities(kind);
   const worker = new Worker({
     serverUrl: server,
     agentId,
@@ -104,8 +111,15 @@ async function runWorker(options) {
 }
 
 async function runTask(action, options) {
-  if (!["run", "status", "wait", "cancel"].includes(action)) {
+  if (!Object.hasOwn(TASK_ACTION_VALUE_FLAGS, action)) {
     console.error(`unknown task action: ${action}`);
+    process.exitCode = 2;
+    return;
+  }
+  const valueFlags = ["server", "token", "id", ...TASK_ACTION_VALUE_FLAGS[action]];
+  const missingValue = valueFlags.find((flag) => options[flag.replaceAll("-", "_")] === true);
+  if (missingValue) {
+    console.error(`--${missingValue} requires a value`);
     process.exitCode = 2;
     return;
   }
@@ -256,7 +270,7 @@ export function parseArgs(args) {
     const inline = separator === -1 ? undefined : arg.slice(separator + 1);
     if (inline !== undefined) {
       result[key.replaceAll("-", "_")] = inline;
-    } else if (args[index + 1] && !args[index + 1].startsWith("--")) {
+    } else if (index + 1 < args.length && !args[index + 1].startsWith("--")) {
       result[key.replaceAll("-", "_")] = args[++index];
     } else {
       result[key.replaceAll("-", "_")] = true;
