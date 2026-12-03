@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runProbe } from "./probes.js";
 import { isRetryableRelayError, normalizeRelayBaseUrl, requestJson, retryAfterDelayMs, stringifyRelayJson } from "./http.js";
 import { messageTypeExpectsReply, normalizeCapabilities } from "./routing.js";
-import { replyIdForMessage, validateAgentId } from "./identifiers.js";
+import { replyIdForMessage, validateAgentId, validateIdentifier } from "./identifiers.js";
 
 const MAX_PROCESS_OUTPUT = 128_000;
 const MAX_ENCODED_OUTPUT = 256_000;
@@ -416,7 +416,11 @@ export class Worker {
         }
         await this.deliverMessageReply(id, reply);
       }
-      await this.request(`${route}/ack`, { method: "POST" });
+      const acknowledgement = await this.request(`${route}/ack`, { method: "POST" });
+      const acknowledged = acknowledgement?.message;
+      if (acknowledged?.id !== id || acknowledged.recipient !== this.agentId || acknowledged.status !== "acknowledged") {
+        throw new Error("relay did not confirm the message acknowledgement");
+      }
       this.messageReplies.delete(id);
     } finally {
       this.activeMessages.delete(id);
@@ -494,14 +498,16 @@ export class Worker {
             || !Number.isSafeInteger(claimed.attempts) || claimed.attempts < 1) {
           throw new Error("relay did not confirm the job claim");
         }
+        if (claimed.claim_token != null) validateIdentifier(claimed.claim_token, "job claim token");
       } catch (error) {
         if ([404, 409].includes(error.status)) {
           this.jobOutcomes.delete(job.id);
           return;
         }
-        const responseMayBeLost = error.status === undefined || error.status === 502 || error.status === 504;
+        const claimMayHaveReachedRelay = claimed !== undefined
+          || error.status === undefined || error.status === 502 || error.status === 504;
         // Attempt zero may have been observed before the claim reached the relay.
-        replayClaim = responseMayBeLost && active.lastQueuedAttempt > 0;
+        replayClaim = claimMayHaveReachedRelay && active.lastQueuedAttempt > 0;
         throw error;
       }
       job = claimed;

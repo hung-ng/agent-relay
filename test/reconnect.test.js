@@ -822,6 +822,46 @@ test("a restarted worker acknowledges a durable reply without rerunning the requ
   assert.equal(requests.filter(({ path }) => path === "/v1/messages").length, 2);
 });
 
+test("an unconfirmed acknowledgement keeps the reply cached for an older coordinator", async (t) => {
+  const cases = [
+    ["missing receipt", {}],
+    ["different message", { message: { id: "other", recipient: "worker", status: "acknowledged" } }],
+    ["different recipient", { message: { id: "review", recipient: "other", status: "acknowledged" } }],
+    ["still delivered", { message: { id: "review", recipient: "worker", status: "delivered" } }]
+  ];
+  for (const [name, receipt] of cases) await t.test(name, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", logger: { log() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    let acknowledgements = 0;
+    t.mock.method(globalThis, "fetch", (url, options) => {
+      const endpoint = new URL(url);
+      if (endpoint.pathname === "/v1/messages/review/ack" && ++acknowledgements === 1) return Response.json(receipt);
+      endpoint.searchParams.delete("include_reply_status");
+      return relayFetch(endpoint, options);
+    });
+    const execute = t.mock.method(worker, "runAgentTask", async () => ({ stdout: "result" }));
+    const message = app.store.createMessage({
+      id: "review", sender: "operator", recipient: "worker", type: "request", payload: { body: "work" }
+    });
+
+    const error = await worker.handleMessage(message).then(() => null, (error) => error);
+    assert.equal(app.store.getMessage(message.id).status, "delivered");
+    await worker.reconcileWork();
+    await worker.drainPromise;
+
+    assert.equal(execute.mock.callCount(), 1);
+    assert.match(error?.message ?? "", /relay did not confirm the message acknowledgement/);
+    assert.equal(app.store.getMessage(message.id).status, "acknowledged");
+    assert.equal(acknowledgements, 2);
+    assert.equal(worker.messageReplies.size, 0);
+  });
+});
+
 test("a worker can use deeply nested legacy message JSON as the prompt", async (t) => {
   for (const field of ["context", "body"]) await t.test(`nested ${field}`, async (t) => {
     const app = createServer({ dbPath: ":memory:", token: "" });
@@ -1021,8 +1061,16 @@ test("a worker keeps its result when a successful HTTP response does not confirm
 });
 
 test("a worker recovers after a claim response does not confirm its job", async (t) => {
-  for (const invalid of [{ id: "other" }, { status: "queued" }, { claimed_by: "other-worker" }, { attempts: 0 }]) {
-    await t.test(Object.keys(invalid)[0], async (t) => {
+  const cases = [
+    ["different job", { id: "other" }],
+    ["non-running status", { status: "queued" }],
+    ["different worker", { claimed_by: "other-worker" }],
+    ["invalid attempt number", { attempts: 0 }],
+    ["non-string claim token", { claim_token: 10 }],
+    ["claim token containing NUL", { claim_token: "claim\0token" }]
+  ];
+  for (const [name, invalid] of cases) {
+    await t.test(name, async (t) => {
       const app = createServer({ dbPath: ":memory:", token: "" });
       const worker = new Worker({
         serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"]
@@ -1045,7 +1093,7 @@ test("a worker recovers after a claim response does not confirm its job", async 
 
       const claimError = await worker.handleJob(job).then(() => null, (error) => error);
       assert.equal(execute.mock.callCount(), 0);
-      assert.match(claimError?.message ?? "", /relay did not confirm the job claim/);
+      assert.match(claimError?.message ?? "", /job claim/);
       assert.equal(worker.activeJobs.size, 0);
       assert.equal(worker.jobControllers.size, 0);
       assert.equal(app.store.getJob(job.id).status, "running");

@@ -126,6 +126,7 @@ test("agent workers turn requests into replies", async () => {
   worker.request = async (path, options = {}) => {
     calls.push({ path, options });
     if (path === "/v1/messages") return { message: { ...options.body, status: "queued" } };
+    if (path.endsWith("/ack")) return { message: { ...message, status: "acknowledged" } };
     return path.endsWith("/deliver?replyable_only=1&include_reply_status=1") ? { message } : {};
   };
   worker.runAgentTask = async ({ prompt }) => ({ command: "claude", stdout: `answer: ${prompt}`, stderr: "", code: 0 });
@@ -198,7 +199,10 @@ test("a failed acknowledgement resends the original reply without rerunning the 
   const message = { id: "message", sender: "operator", recipient: "worker", status: "delivered", type: "request", payload: { body: "work" } };
   worker.request = async (route, options) => {
     if (route.endsWith("/deliver?replyable_only=1&include_reply_status=1")) return { message };
-    if (route.endsWith("/ack") && acknowledgements++ === 0) throw new Error("acknowledgement lost");
+    if (route.endsWith("/ack")) {
+      if (acknowledgements++ === 0) throw new Error("acknowledgement lost");
+      return { message: { ...message, status: "acknowledged" } };
+    }
     if (route === "/v1/messages") {
       replies.push(options.body);
       return { message: { ...options.body, status: "queued" } };
@@ -226,7 +230,10 @@ test("an unconfirmed reply receipt leaves the request and cached reply pending",
       if (replies.length === 1) return {};
       return { message: { ...options.body, status: "queued" } };
     }
-    if (route.endsWith("/ack")) acknowledgements += 1;
+    if (route.endsWith("/ack")) {
+      acknowledgements += 1;
+      return { message: { ...message, status: "acknowledged" } };
+    }
     return {};
   };
   let executions = 0;

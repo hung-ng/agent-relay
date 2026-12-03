@@ -256,7 +256,7 @@ export function createServer({
 
   function publishJobEvent(job) {
     const event = job.status === "queued" ? "job.created" : `job.${job.status}`;
-    for (const agentId of new Set([job.target_agent, job.requested_by].filter(Boolean))) publish(agentId, event, job);
+    for (const agentId of new Set([job.target_agent, job.requested_by, job.claimed_by].filter(Boolean))) publish(agentId, event, job);
   }
 
   function openEvents(agentId, request, response, { compact }) {

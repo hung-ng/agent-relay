@@ -278,10 +278,10 @@ export class Store {
     const rows = this.db.prepare(`
       UPDATE jobs
       SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
-          error = 'target agent went offline before completing the job',
+          error = 'worker went offline before completing the job',
           completed_at = CASE WHEN attempts >= max_attempts THEN ? ELSE NULL END,
           started_at = NULL, claimed_by = NULL, claim_token = NULL
-      WHERE status = 'running' AND target_agent IN (SELECT id FROM agents WHERE status = 'offline')
+      WHERE status = 'running' AND COALESCE(claimed_by, target_agent) IN (SELECT id FROM agents WHERE status = 'offline')
       RETURNING *, CAST(created_at AS TEXT) AS recovery_order,
         (${ADDRESSABLE_JOB_ID} AND ${readableTextSql("payload")}
           AND (result IS NULL OR ${readableTextSql("result")})) AS publishable
@@ -392,9 +392,13 @@ export class Store {
     const jobColumns = idsOnly && includeJobState ? "id, status, attempts" : columns;
     const jobPayloadFilter = !idsOnly && !agent ? `AND ${readableJsonSql("payload")}` : "";
     const jobResultFilter = !idsOnly || agent ? `AND (result IS NULL OR result = '' OR ${readableJsonSql("result")})` : "";
+    // Keep the status conditions in both branches so SQLite can use the target and status index.
     const jobs = this.db.prepare(`
       SELECT ${jobColumns} FROM jobs
-      WHERE target_agent = :agentId AND status IN ('queued', 'running')
+      WHERE (
+        (target_agent = :agentId AND status IN ('queued', 'running'))
+        OR (target_agent IS NULL AND status = 'running' AND claimed_by = :agentId)
+      )
         AND ${ADDRESSABLE_JOB_ID}
         ${jobSupportFilter}
         ${jobPayloadFilter}

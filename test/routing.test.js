@@ -176,6 +176,77 @@ test("pending job state is opt-in for ID-only reads", async (t) => {
   assert.deepEqual(full.value.jobs.find(({ id }) => id === "running-job"), claim.value.job);
 });
 
+test("untargeted jobs replay for their claimant and recover when the claimant goes offline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 23) });
+  const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+  t.after(() => app.close());
+  for (const id of ["expiring", "online"]) {
+    app.store.registerAgent({ id, hostId: "host", kind: "probe", capabilities: ["network.probe"] });
+  }
+  for (const [id, agent, maxAttempts] of [["retry", "expiring", 2], ["exhausted", "expiring", 1], ["active", "online", 2]]) {
+    app.store.createJob({ id, kind: "network.probe", requestedBy: "operator", requiredCapability: "network.probe", maxAttempts });
+    const { response, value } = await jsonRequest(app, "POST", `/v1/jobs/${id}/claim`, {
+      agent_id: agent, claim_token_version: 1
+    }, { "x-agent-id": agent });
+    assert.equal(response.status, 200);
+    assert.equal(value.job.claimed_by, agent);
+    assert.equal(value.job.target_agent, null);
+  }
+  const pending = async (agent) => {
+    const { response, value } = await jsonRequest(app, "GET",
+      `/v1/pending?agent_id=${agent}&ids_only=1&supported_jobs_only=1`, undefined, { "x-agent-id": agent });
+    assert.equal(response.status, 200);
+    return value.jobs.map(({ id }) => id).sort();
+  };
+
+  await t.test("running claims replay for their owner", async () => {
+    assert.deepEqual(await pending("expiring"), ["exhausted", "retry"]);
+    assert.deepEqual(await pending("online"), ["active"]);
+  });
+
+  await t.test("stale claims requeue or fail according to the attempt limit", async () => {
+    t.mock.timers.tick(45_001);
+    const heartbeat = await jsonRequest(app, "POST", "/v1/agents/online/heartbeat", undefined, { "x-agent-id": "online" });
+    assert.equal(heartbeat.response.status, 200);
+    assert.deepEqual(app.store.refreshStaleJobs().map(({ id, status }) => [id, status]).sort(), [
+      ["exhausted", "failed"], ["retry", "queued"]
+    ]);
+    assert.deepEqual(await pending("expiring"), []);
+    assert.deepEqual(await pending("online"), ["active"]);
+    const retry = await jsonRequest(app, "POST", "/v1/jobs/retry/claim", {
+      agent_id: "online", claim_token_version: 1
+    }, { "x-agent-id": "online" });
+    assert.equal(retry.response.status, 200);
+    assert.equal(retry.value.job.attempts, 2);
+  });
+});
+
+test("cancelling an untargeted job notifies its claimant", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+  t.after(() => app.close());
+  app.store.registerAgent({ id: "worker", hostId: "host" });
+  app.store.createJob({ id: "job", kind: "network.probe", requestedBy: "operator" });
+  const claim = await jsonRequest(app, "POST", "/v1/jobs/job/claim", {
+    agent_id: "worker", claim_token_version: 1
+  }, { "x-agent-id": "worker" });
+  assert.equal(claim.response.status, 200);
+
+  const frames = [];
+  const request = Object.assign(new EventEmitter(), requestFor("GET", "/v1/events?agent_id=worker&compact=1", undefined, { "x-agent-id": "worker" }));
+  const response = Object.assign(new EventEmitter(), {
+    writeHead(status) { assert.equal(status, 200); },
+    write(frame) { frames.push(frame); },
+    end() { this.emit("close"); }
+  });
+  app.server.emit("request", request, response);
+  const cancellation = await jsonRequest(app, "POST", "/v1/jobs/job/cancel", {}, { "x-agent-id": "operator" });
+  assert.equal(cancellation.response.status, 200);
+  assert.deepEqual(frames, [
+    'event: ready\ndata: {"agent_id":"worker"}\n\n',
+    'event: job.cancelled\ndata: {"id":"job","target_agent":null,"status":"cancelled","attempts":1}\n\n'
+  ]);
+});
+
 test("coordinator accepts both rotation credentials and rejects the previous one after revocation", async (t) => {
   const overlapping = createServer({ dbPath: ":memory:", token: "new-token", previousToken: "old-token" });
   const revoked = createServer({ dbPath: ":memory:", token: "new-token", previousToken: "" });
