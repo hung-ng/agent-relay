@@ -1,7 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 export const MAX_ENCODED_ID_LENGTH = 4096;
 export const MAX_ENCODED_REPLY_ID_LENGTH = MAX_ENCODED_ID_LENGTH + encodeURIComponent("reply:").length;
+
+export function replyIdForMessage(messageId) {
+  const id = `reply:${messageId}`;
+  if (id === id.trim() && encodeURIComponent(id).length <= MAX_ENCODED_REPLY_ID_LENGTH) return id;
+  const digest = createHash("sha256").update(messageId).digest("hex");
+  return `reply-sha256:${digest}`;
+}
 
 export function validateIdentifier(value, field) {
   if (typeof value !== "string") throw identifierError(field, "must be a string");

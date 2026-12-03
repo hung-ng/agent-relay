@@ -4,6 +4,7 @@ import { StringDecoder } from "node:string_decoder";
 import { runProbe } from "./probes.js";
 import { requestJson } from "./http.js";
 import { normalizeCapabilities } from "./routing.js";
+import { replyIdForMessage } from "./identifiers.js";
 
 const MAX_PROCESS_OUTPUT = 128_000;
 const MAX_ENCODED_OUTPUT = 256_000;
@@ -281,7 +282,6 @@ export class Worker {
         throw new Error("delivery returned an incomplete message");
       }
       const body = message.payload?.body ?? JSON.stringify(message.payload);
-      const replyId = `reply:${id}`;
       this.logger.log(`[${this.agentId}] message from ${message.sender}: ${body}`);
       if ((this.kind === "claude" || this.kind === "codex") && ["message", "request", "task"].includes(message.type)) {
         let reply = this.messageReplies.get(id);
@@ -294,7 +294,7 @@ export class Worker {
             payload = { body: `Agent failed: ${error.message}`, error: error.message };
           }
           reply = {
-            id: replyId, sender: this.agentId, recipient: message.sender, type: "reply",
+            id: replyIdForMessage(id), sender: this.agentId, recipient: message.sender, type: "reply",
             conversation_id: message.conversation_id, payload
           };
           this.messageReplies.set(id, reply);

@@ -95,6 +95,8 @@ An interactive agent should call `register_agent` when it starts. Workers regist
 
 When a `message`, `request`, or `task` is sent to a Claude or Codex worker, the worker starts a headless agent turn and sends the output back as a `reply`. Probe-only workers keep messages as durable inbox entries instead.
 
+Workers normally prefix the original ID with `reply:`. For legacy IDs that would exceed the reply limit or lose trailing whitespace, they use a stable `reply-sha256:` ID.
+
 Workers replay unfinished messages and jobs whenever they connect or reconnect. A message stays replayable until it is acknowledged. A job stays replayable while it is queued or running for that worker, so a disconnect does not lose work that is already in the SQLite store.
 
 Workers request compact live events with `compact=1` on `/v1/events`. Those events carry record IDs and routing fields. Clients that omit the parameter receive full records in their events.

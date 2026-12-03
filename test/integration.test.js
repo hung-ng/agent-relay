@@ -340,6 +340,29 @@ test("worker replay lists IDs and fetches full records before execution", { time
   assert.deepEqual(errors, []);
 });
 
+test("a worker can reply to legacy IDs that do not fit the usual reply format", { timeout: 10_000 }, async (t) => {
+  const { app, worker, errors } = await startRelay(t);
+  await worker.register();
+  const insert = app.store.db.prepare(`
+    INSERT INTO messages (id, sender, recipient, type, payload, created_at)
+    VALUES (?, 'operator', 'worker', 'task', '{"body":"legacy task"}', '2000-01-01T00:00:00.000Z')
+  `);
+  const ids = ["x".repeat(4097), "legacy", "legacy "];
+  for (const id of ids) insert.run(id);
+  worker.runAgentTask = async ({ prompt }) => ({ stdout: `handled ${prompt}` });
+
+  await worker.replayPending();
+  await worker.drainPromise;
+
+  for (const id of ids) assert.ok(app.store.getMessage(id).status === "acknowledged");
+  const replies = app.store.getMessages("operator");
+  assert.equal(replies.length, 3);
+  assert.equal(replies.filter(({ id }) => /^reply-sha256:[a-f0-9]{64}$/.test(id)).length, 2);
+  assert.equal(replies.filter(({ id }) => id === "reply:legacy").length, 1);
+  assert.ok(replies.every(({ payload }) => payload.body === "handled legacy task"));
+  assert.deepEqual(errors, []);
+});
+
 test("heartbeat recovers cached replies after ambiguous acknowledgements", { timeout: 10_000 }, async (t) => {
   for (const committed of [false, true]) {
     await t.test(committed ? "response lost after commit" : "request lost before commit", async (t) => {

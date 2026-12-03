@@ -211,46 +211,29 @@ function jsonStringBytes(value, limit) {
 }
 
 function connectTcp(host, port, timeoutMs, signal) {
-  return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ host, port: Number(port) });
-    let settled = false;
-    const finish = (error) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      socket.destroy();
-      if (error) reject(error);
-      else resolve();
-    };
-    const onAbort = () => finish(signal.reason);
-    socket.once("connect", () => finish());
-    socket.once("error", finish);
-    socket.setTimeout(timeoutMs, () => finish(new Error(`timed out after ${timeoutMs}ms`)));
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
-  });
+  const socket = net.createConnection({ host, port: Number(port) });
+  return waitForConnection(socket, "connect", timeoutMs, signal);
 }
 
 function connectTls(host, port, servername = host, timeoutMs, signal) {
-  return new Promise((resolve, reject) => {
-    const socket = tls.connect({ host, port: Number(port), servername, rejectUnauthorized: false });
-    let settled = false;
-    const finish = (error) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      const details = error ? null : { protocol: socket.getProtocol(), authorized: socket.authorized };
-      socket.destroy();
-      if (error) reject(error);
-      else resolve(details);
-    };
-    const onAbort = () => finish(signal.reason);
-    socket.once("secureConnect", () => finish());
-    socket.once("error", finish);
-    socket.setTimeout(timeoutMs, () => finish(new Error(`timed out after ${timeoutMs}ms`)));
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
+  const socket = tls.connect({ host, port: Number(port), servername, rejectUnauthorized: false });
+  return waitForConnection(socket, "secureConnect", timeoutMs, signal, () => ({
+    protocol: socket.getProtocol(), authorized: socket.authorized
+  }));
+}
+
+async function waitForConnection(socket, event, timeoutMs, signal, readDetails) {
+  const connected = new Promise((resolve, reject) => {
+    socket.once(event, resolve);
+    socket.once("error", reject);
+    socket.once("close", () => reject(new Error("connection closed before the probe connected")));
   });
+  try {
+    await timeoutPromise(connected, timeoutMs, null, signal);
+    return readDetails?.();
+  } finally {
+    socket.destroy();
+  }
 }
 
 function normalizeTimeout(value) {

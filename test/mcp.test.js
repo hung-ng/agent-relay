@@ -140,6 +140,28 @@ test("MCP array and null tool results remain valid text-only results", async (t)
   }
 });
 
+test("MCP returns a message that arrives during the last polling interval", async (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const { promise: polled, resolve: markPolled } = Promise.withResolvers();
+  const read = store.getPendingMessages.bind(store);
+  t.mock.method(store, "getPendingMessages", (...args) => {
+    const messages = read(...args);
+    markPolled();
+    return messages;
+  });
+  const handler = createMcpHandler({ store, publish() {} });
+  const request = requestFor({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+    name: "wait_for_message", arguments: { agent_id: "worker", timeout_ms: 100 }
+  } });
+  const response = responseFor();
+  const handled = handler(request, response);
+  await polled;
+  const message = store.createMessage({ sender: "operator", recipient: "worker", payload: { body: "arrived" } });
+  await handled;
+  assert.deepEqual(JSON.parse(response.body).result.structuredContent, message);
+});
+
 test("MCP stops polling when the client disconnects", async (t) => {
   for (const [name, args, storeMethod, pending] of [
     ["wait_for_job", { job_id: "job" }, "getJob", { status: "queued" }],

@@ -301,27 +301,37 @@ function validateToolArguments(name, args) {
   }
 }
 
-async function waitForJob(store, id, timeoutMs = 10000, signal) {
-  signal.throwIfAborted();
-  const deadline = Date.now() + Math.min(Math.max(Number(timeoutMs) || 10000, 100), 30000);
-  while (Date.now() < deadline) {
-    const job = store.getJob(id);
-    if (!job) throw new Error(`job not found: ${id}`);
-    if (["completed", "failed", "cancelled"].includes(job.status)) return job;
-    await delay(100, undefined, { signal });
-  }
-  return store.getJob(id);
+function waitForJob(store, id, timeoutMs, signal) {
+  return pollUntil({
+    read: () => {
+      const job = store.getJob(id);
+      if (!job) throw new Error(`job not found: ${id}`);
+      return job;
+    },
+    ready: (job) => ["completed", "failed", "cancelled"].includes(job.status),
+    timeoutMs,
+    signal
+  });
 }
 
-async function waitForMessage(store, agentId, timeoutMs = 10000, signal) {
-  signal.throwIfAborted();
-  const deadline = Date.now() + Math.min(Math.max(Number(timeoutMs) || 10000, 100), 30000);
-  while (Date.now() < deadline) {
-    const message = store.getPendingMessages(agentId, 1)[0];
-    if (message) return message;
-    await delay(100, undefined, { signal });
+function waitForMessage(store, agentId, timeoutMs, signal) {
+  return pollUntil({
+    read: () => store.getPendingMessages(agentId, 1)[0] ?? null,
+    ready: Boolean,
+    timeoutMs,
+    signal
+  });
+}
+
+async function pollUntil({ read, ready, timeoutMs = 10000, signal }) {
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    signal.throwIfAborted();
+    const value = read();
+    const remaining = deadline - performance.now();
+    if (ready(value) || remaining <= 0) return value;
+    await delay(Math.min(100, Math.ceil(remaining)), undefined, { signal });
   }
-  return null;
 }
 
 function jsonRpcError(id, code, message, data) {

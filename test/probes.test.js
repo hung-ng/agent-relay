@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import net from "node:net";
+import tls from "node:tls";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { runProbe } from "../src/probes.js";
 
 test("a cancelled probe does not start any checks", async () => {
@@ -33,6 +37,67 @@ test("runs a DNS probe and returns structured results", async () => {
   assert.equal(result.checks[0].type, "dns");
   assert.ok(result.checks[0].addresses.length > 0);
 });
+
+for (const [type, transport, connect, connected] of [
+  ["tcp", net, "createConnection", "connect"],
+  ["tls", tls, "connect", "secureConnect"]
+]) {
+  test(`${type} probe returns details for a successful connection`, async (t) => {
+    const socket = new EventEmitter();
+    socket.setTimeout = () => socket;
+    socket.destroy = t.mock.fn();
+    socket.authorized = true;
+    socket.getProtocol = () => {
+      assert.equal(socket.destroy.mock.callCount(), 0);
+      return "TLSv1.3";
+    };
+    t.mock.method(transport, connect, () => socket);
+
+    const probe = runProbe({ checks: [{ type, host: "localhost", port: 8080 }] });
+    socket.emit(connected);
+    const report = await probe;
+    assert.equal(report.ok, true);
+    assert.equal(report.checks[0].type, type);
+    if (type === "tls") {
+      assert.equal(report.checks[0].protocol, "TLSv1.3");
+      assert.equal(report.checks[0].authorized, true);
+    }
+    assert.equal(socket.destroy.mock.callCount(), 1);
+  });
+
+  test(`${type} probe enforces a deadline independent of socket inactivity`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const socket = new EventEmitter();
+    socket.setTimeout = () => socket;
+    socket.destroy = t.mock.fn();
+    t.mock.method(transport, connect, () => socket);
+
+    const probe = runProbe({ timeout_ms: 25, checks: [{ type, host: "localhost", port: 8080 }] });
+    t.mock.timers.tick(24);
+    assert.equal(await Promise.race([probe, nextTurn("pending")]), "pending");
+    t.mock.timers.tick(1);
+    const report = await Promise.race([probe, nextTurn("pending")]);
+    assert.notEqual(report, "pending");
+    assert.equal(report.ok, false);
+    assert.match(report.checks[0].error, /timed out after 25ms/);
+    assert.equal(socket.destroy.mock.callCount(), 1);
+  });
+
+  test(`${type} probe reports a socket that closes before connecting`, async (t) => {
+    const socket = new EventEmitter();
+    socket.setTimeout = () => socket;
+    socket.destroy = t.mock.fn();
+    t.mock.method(transport, connect, () => socket);
+
+    const probe = runProbe({ checks: [{ type, host: "localhost", port: 8080 }] });
+    socket.emit("close");
+    const report = await Promise.race([probe, nextTurn("pending")]);
+    assert.notEqual(report, "pending");
+    assert.equal(report.ok, false);
+    assert.match(report.checks[0].error, /connection closed/);
+    assert.equal(socket.destroy.mock.callCount(), 1);
+  });
+}
 
 test("reports unsupported probes without aborting the result", async () => {
   const result = await runProbe({ checks: [{ type: "shell" }] });
