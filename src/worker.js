@@ -39,9 +39,11 @@ export class Worker {
     this.jobControllers = new Map();
     this.jobOutcomes = new Map();
     this.messageReplies = new Map();
-    this.outputRetryAt = new WeakMap();
+    this.messageRetryAt = new Map();
+    this.jobOutcomeRetryAt = new WeakMap();
     this.pendingWork = new Map();
     this.pendingCursors = { messages: null, jobs: null };
+    this.pendingReplayRetryAt = 0;
     this.replayJobsFirst = false;
     this.drainPromise = null;
     this.registrationRetryAt = 0;
@@ -374,6 +376,11 @@ export class Worker {
   }
 
   async readPending() {
+    const now = performance.now();
+    for (const [id, retryAt] of this.messageRetryAt) {
+      if (retryAt <= now) this.messageRetryAt.delete(id);
+    }
+    if (this.pendingReplayRetryAt > now) return;
     const { messages, jobs } = this.pendingCursors;
     const params = new URLSearchParams({
       agent_id: this.agentId, limit: String(PENDING_BATCH_LIMIT), ids_only: "1",
@@ -384,6 +391,7 @@ export class Worker {
     if (jobs) params.set("jobs_after", jobs);
     const pending = await this.request(`/v1/pending?${params}`).catch((error) => {
       if (error.status === 400) this.pendingCursors = { messages: null, jobs: null };
+      if (isRetryableRelayError(error)) this.pendingReplayRetryAt = retryDeadline(error) ?? 0;
       throw error;
     });
     const scopes = [["messages", "message"], ["jobs", "job"]];
@@ -410,14 +418,12 @@ export class Worker {
     return this.kind === "claude" || this.kind === "codex";
   }
 
-  #outputRetryPending(output) {
-    return (this.outputRetryAt.get(output) ?? 0) > performance.now();
+  #messageRetryPending(id) {
+    return (this.messageRetryAt.get(id) ?? 0) > performance.now();
   }
 
-  #deferOutput(output, error) {
-    if (output && error?.retryAfterMs > 0) {
-      this.outputRetryAt.set(output, performance.now() + Math.min(error.retryAfterMs, MAX_WORKER_RETRY_AFTER_MS));
-    }
+  #jobOutcomeRetryPending(outcome) {
+    return (this.jobOutcomeRetryAt.get(outcome) ?? 0) > performance.now();
   }
 
   handleEvent({ event, data }) {
@@ -436,7 +442,7 @@ export class Worker {
   enqueueWork(type, item, { fromReplay = false } = {}) {
     const id = item?.id;
     if (this.stopped || !id) return;
-    if (type === "message" && (this.activeMessages.has(id) || this.messageReplies.has(id))) return;
+    if (type === "message" && (this.activeMessages.has(id) || this.messageReplies.has(id) || this.#messageRetryPending(id))) return;
     if (type === "job") {
       const active = this.jobControllers.get(id);
       if (item.status === "queued" && Number.isSafeInteger(item.attempts) && item.attempts >= 0) {
@@ -448,7 +454,7 @@ export class Worker {
         const outcome = this.jobOutcomes.get(id);
         if (outcome && item.attempts >= outcome.attempts) this.jobOutcomes.delete(id);
       }
-      if (this.#outputRetryPending(this.jobOutcomes.get(id))) return;
+      if (this.#jobOutcomeRetryPending(this.jobOutcomes.get(id))) return;
       if (this.activeJobs.has(id) && !active?.controller.signal.aborted) {
         if (active?.deliveringOutcome) active.hasPendingHint = true;
         return;
@@ -509,8 +515,8 @@ export class Worker {
   }
 
   async handleMessage({ id }) {
-    if (this.stopped || this.activeMessages.has(id)) return;
-    if (this.#outputRetryPending(this.messageReplies.get(id))) return;
+    if (this.stopped || this.activeMessages.has(id) || this.#messageRetryPending(id)) return;
+    this.messageRetryAt.delete(id);
     this.activeMessages.add(id);
     try {
       const route = `/v1/messages/${encodeURIComponent(id)}`;
@@ -556,7 +562,8 @@ export class Worker {
       }
       this.messageReplies.delete(id);
     } catch (error) {
-      this.#deferOutput(this.messageReplies.get(id), error);
+      const retryAt = retryDeadline(error);
+      if (retryAt !== undefined) this.messageRetryAt.set(id, retryAt);
       throw error;
     } finally {
       this.activeMessages.delete(id);
@@ -599,7 +606,7 @@ export class Worker {
 
   async handleJob(job, { cachedOutcome = null, hasPendingHint = false } = {}) {
     if (this.stopped || this.activeJobs.has(job.id)) return;
-    if (this.#outputRetryPending(cachedOutcome ?? this.jobOutcomes.get(job.id))) return;
+    if (this.#jobOutcomeRetryPending(cachedOutcome ?? this.jobOutcomes.get(job.id))) return;
     this.activeJobs.add(job.id);
     const controller = new AbortController();
     const active = {
@@ -708,7 +715,8 @@ export class Worker {
       active.replayAfterDelivery = status === "queued";
     } catch (error) {
       if (signal.aborted || !active.hasPendingHint || error.status !== 409 || error.message !== "job claim is no longer current") {
-        this.#deferOutput(outcome, error);
+        const retryAt = retryDeadline(error);
+        if (retryAt !== undefined) this.jobOutcomeRetryAt.set(outcome, retryAt);
         throw error;
       }
       active.replayAfterDelivery = true;
@@ -747,6 +755,12 @@ export class Worker {
       ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
       "x-agent-id": this.agentId
     };
+  }
+}
+
+function retryDeadline(error) {
+  if (error?.retryAfterMs > 0) {
+    return performance.now() + Math.min(error.retryAfterMs, MAX_WORKER_RETRY_AFTER_MS);
   }
 }
 

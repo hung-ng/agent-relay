@@ -403,6 +403,62 @@ test("reconnection refreshes pending work after a pre-connection read finishes",
   assert.deepEqual(requests.filter(({ path }) => path === "/v1/pending").map(({ time }) => time - start), [0, 3000]);
 });
 
+test("pending replay honors Retry-After across reconnects and heartbeats", async (t) => {
+  for (const [status, retryAfter, deadline, nextPass] of [
+    [429, "20", 20_000, 30_000], [503, "600", 300_000, 300_000]
+  ]) await t.test(`HTTP ${status}`, async (t) => {
+    const start = Date.UTC(2026, 9, 23);
+    enableRegistrationTimers(t, start);
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+      logger: { error() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    const requests = mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    const pendingReads = [];
+    let connections = 0;
+    t.mock.method(globalThis, "fetch", (url, options) => {
+      const { pathname } = new URL(url);
+      if (pathname === "/v1/events" && ++connections === 1) return new Response(null, { status: 503 });
+      if (pathname === "/v1/pending") {
+        pendingReads.push(performance.now());
+        if (pendingReads.length === 1) return new Response(null, { status, headers: { "Retry-After": retryAfter } });
+      }
+      return relayFetch(url, options);
+    });
+    worker.runAgentTask = async ({ prompt }) => ({ stdout: prompt });
+    const missed = app.store.createJob({
+      id: "missed", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "replay" }
+    });
+
+    await worker.start();
+    await nextTurn();
+    assert.deepEqual(pendingReads, [0]);
+    await advanceTime(t, 15_000);
+    assert.equal(connections, 2);
+    assert.equal(requests.filter(({ path }) => path.endsWith("/heartbeat")).length, 1);
+    assert.deepEqual(pendingReads, [0]);
+
+    const { job: live } = await jsonRequest(app, "POST", "/v1/jobs", {
+      id: "live", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: "live" }
+    });
+    await nextTurn();
+    await worker.drainPromise;
+    assert.equal(app.store.getJob(live.id).status, "completed");
+    assert.equal(app.store.getJob(missed.id).status, "queued");
+
+    await advanceTime(t, deadline - 15_000 - 1);
+    await worker.replayPending();
+    assert.deepEqual(pendingReads, [0]);
+    await advanceTime(t, nextPass - deadline + 1);
+    await worker.drainPromise;
+    assert.deepEqual(pendingReads, [0, nextPass]);
+    assert.equal(app.store.getJob(missed.id).status, "completed");
+  });
+});
+
 test("heartbeat registration delays carry over when the event stream disconnects", async (t) => {
   const start = Date.UTC(2026, 9, 23);
   enableRegistrationTimers(t, start);
@@ -1691,6 +1747,63 @@ test("cached worker output waits for Retry-After while other work runs", async (
       assert.equal(app.store.getMessage("review").status, "acknowledged");
       assert.equal(app.store.getMessage("reply:review").payload.body, "review");
     }
+  });
+});
+
+test("message replay honors Retry-After without a cached reply", async (t) => {
+  for (const { name, action, kind } of [
+    { name: "delivery", action: "deliver", kind: "codex" },
+    { name: "probe acknowledgment", action: "ack", kind: "probe" },
+    { name: "stored reply acknowledgment", action: "ack", kind: "codex" }
+  ]) await t.test(name, async (t) => {
+    const start = Date.UTC(2026, 9, 23);
+    enableRegistrationTimers(t, start);
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind, logger: { log() {}, error() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    mockTransport(t, app);
+    const relayFetch = globalThis.fetch;
+    const attempts = [];
+    t.mock.method(globalThis, "fetch", (url, options) => {
+      if (new URL(url).pathname === `/v1/messages/review/${action}`) {
+        attempts.push(Date.now() - start);
+        if (attempts.length === 1) return new Response(null, { status: 429, headers: { "Retry-After": "10" } });
+      }
+      return relayFetch(url, options);
+    });
+    const prompts = [];
+    worker.runAgentTask = async ({ prompt }) => { prompts.push(prompt); return { stdout: prompt }; };
+    await worker.register();
+    const message = app.store.createMessage({
+      id: "review", sender: "operator", recipient: "worker", type: "request", payload: { body: "review" }
+    });
+    if (name === "stored reply acknowledgment") {
+      app.store.markMessageDeliveredBy(message.id, worker.agentId);
+      app.store.createMessage({
+        id: "reply:review", sender: worker.agentId, recipient: "operator", type: "reply",
+        payload: { body: "previous reply", in_reply_to: message.id }
+      });
+    }
+    await assert.rejects(worker.handleMessage(message), { status: 429 });
+    assert.equal(worker.messageReplies.has(message.id), false);
+
+    const unrelated = app.store.createMessage({ id: "notice", sender: "operator", recipient: "worker", type: "reply" });
+    const replay = async () => { await worker.replayPending(); await worker.drainPromise; };
+    worker.handleEvent({ event: "message.created", data: message });
+    await replay();
+    assert.equal(app.store.getMessage(unrelated.id).status, "acknowledged");
+    assert.deepEqual(attempts, [0]);
+
+    t.mock.timers.tick(9_999);
+    await replay();
+    assert.deepEqual(attempts, [0]);
+    t.mock.timers.tick(1);
+    await replay();
+    assert.deepEqual(attempts, [0, 10_000]);
+    assert.equal(app.store.getMessage(message.id).status, "acknowledged");
+    assert.deepEqual(prompts, action === "deliver" ? ["review"] : []);
   });
 });
 

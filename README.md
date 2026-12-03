@@ -113,6 +113,8 @@ Workers keep up to 400 waiting IDs in memory. Pending replay can replace a newer
 
 Pending replay advances through a bounded sweep of messages and jobs, then starts again at the oldest work. A full page of failed deliveries can stay pending while later records get a chance to run. When the waiting queue fills, replay resumes at the first record it could not queue and shares newly available slots between messages and jobs. Workers use the original first-page behavior with older coordinators that do not return cursors.
 
+On a temporary pending read failure, `Retry-After` sets a wait of up to five minutes before a recovery pass can try the read again. Workers continue processing live events during the wait.
+
 Workers replay jobs that match the capabilities and kind in their current registration. Incompatible jobs stay in the store without taking up the replay batch. Replay and inbox reads skip records with unreadable stored JSON before applying the limit.
 
 The relay treats unreadable agent capabilities or metadata as empty. The next registration replaces those fields with the worker's current values.
@@ -136,6 +138,8 @@ Execution can repeat after a disconnect or retry. Tasks with side effects must t
 While a worker stays running, it retains undelivered job results and message replies so it can resend them after a network error without repeating the same execution. A job result can be resent while another task is running. These cached results do not survive a worker restart. If a reply linked to the request was stored before the worker stopped, the restarted worker acknowledges the request without running it again.
 
 Cached replies are retried outside the waiting queue, even while another task is running. If the server already acknowledged the message, the worker releases the cached reply without running the task again.
+
+With `Retry-After`, the relay can delay retries for a message or cached job result by up to five minutes. The worker keeps processing other work during the delay.
 
 ## Run a Codex workflow
 
@@ -298,4 +302,51 @@ launchctl bootstrap "$launch_domain" "$HOME/Library/LaunchAgents/$backup_label.p
 launchctl bootstrap "$launch_domain" "$HOME/Library/LaunchAgents/$monitor_label.plist"
 ```
 
-Database and backup files use mode `0600`; new data and backup directories use `0700`. Backups require an existing source database and verify SQLite integrity before keeping a copy under `data/backups`. Keep a copy on another disk or machine. Restoring one requires stopping the server, moving the current database aside, copying the selected backup to `data/agent-relay.db`, and starting the server again.
+Database and backup files use mode `0600`, and new data and backup directories use `0700`. Backups require an existing source database and verify SQLite integrity before keeping a copy under `data/backups`. Keep a copy on another disk or machine.
+
+To restore a snapshot, stop the server and wait for any running backup to finish. Set `database` to the database file on disk, resolving any symlink in `AGENT_RELAY_DB`, and `backup` to the selected snapshot. Run this block as the account that runs the server. The database directory must support hard links.
+
+```bash
+(
+  set -eu
+  umask 077
+  database="data/agent-relay.db"
+  backup="data/backups/agent-relay-YYYYMMDDTHHMMSSmmmZ.db"
+
+  node --input-type=module - "$database" "$backup" <<'JS'
+import { chmodSync, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
+         realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+
+const [, , database, backup] = process.argv;
+const snapshot = statSync(backup, { bigint: true });
+if (!snapshot.isFile()) throw new Error(`Choose a backup file at ${backup}`);
+
+const previousFiles = [];
+for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+  const file = database + suffix;
+  const entry = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!entry) continue;
+  if (!entry.isFile()) throw new Error(`Expected a regular file at ${file}`);
+  if (entry.dev === snapshot.dev && entry.ino === snapshot.ino) {
+    throw new Error(`The selected backup is the same file as ${file}`);
+  }
+  previousFiles.push(file);
+}
+
+const archive = mkdtempSync(join(realpathSync(dirname(database)), ".agent-relay-before-restore."));
+const previous = join(archive, "previous");
+mkdirSync(previous, { mode: 0o700 });
+console.log(`Previous database files will be saved in ${previous}`);
+
+const staged = join(archive, "snapshot.db");
+copyFileSync(backup, staged);
+chmodSync(staged, 0o600);
+for (const file of previousFiles) renameSync(file, join(previous, basename(file)));
+linkSync(staged, database);
+unlinkSync(staged);
+JS
+)
+```
+
+Start the server after the block succeeds. The saved database, WAL, shared-memory file, and rollback journal stay together in the printed directory when present. If the block fails, keep the server stopped and check both the original location and the printed directory for the previous files.
