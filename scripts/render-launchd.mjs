@@ -106,13 +106,18 @@ async function main() {
 }
 
 function monitorHostname(host) {
-  if (isIP(host) === 6 && !host.includes("%")) {
+  const family = isIP(host);
+  if (family === 4) return host === "0.0.0.0" ? "127.0.0.1" : host;
+  if (family === 6 && !host.includes("%")) {
     const { hostname } = new URL(`http://[${host}]`);
     return hostname === "[::]" ? "[::1]" : hostname;
   }
   const hostname = /^[\p{L}\p{N}\p{M}_.-]+$/u.test(host) && domainToASCII(host);
-  if (!hostname) throw new Error("AGENT_RELAY_HOST must name a bind address for the default monitor URL");
-  return hostname === "0.0.0.0" ? "127.0.0.1" : hostname;
+  // URL parsing can interpret a noncanonical IPv4 spelling differently from the OS resolver.
+  if (!hostname || isIP(hostname) === 4) {
+    throw new Error("AGENT_RELAY_HOST must name a bind address the monitor can use directly. Use a canonical address or set AGENT_RELAY_MONITOR_URL.");
+  }
+  return hostname;
 }
 
 async function validateDirectory(directory) {

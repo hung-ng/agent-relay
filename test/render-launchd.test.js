@@ -244,6 +244,10 @@ test("CLI validates inputs before mutations and preserves the installed plist on
     ["monitor fallback host with a path", "monitor", { AGENT_RELAY_HOST: "relay.local/path" }, /AGENT_RELAY_HOST must name a bind address/],
     ["monitor fallback host with credentials", "monitor", { AGENT_RELAY_HOST: "agent@relay.local" }, /AGENT_RELAY_HOST must name a bind address/],
     ["monitor fallback host with a port", "monitor", { AGENT_RELAY_HOST: "relay.local:80" }, /AGENT_RELAY_HOST must name a bind address/],
+    ["monitor fallback IPv4 with leading zeros", "monitor", { AGENT_RELAY_HOST: "127.0.0.010" }, /set AGENT_RELAY_MONITOR_URL/],
+    ["monitor fallback abbreviated IPv4", "monitor", { AGENT_RELAY_HOST: "127.1" }, /set AGENT_RELAY_MONITOR_URL/],
+    ["monitor fallback hexadecimal IPv4", "monitor", { AGENT_RELAY_HOST: "0x7f000001" }, /set AGENT_RELAY_MONITOR_URL/],
+    ["monitor fallback scoped IPv6", "monitor", { AGENT_RELAY_HOST: "fe80::1%lo0" }, /set AGENT_RELAY_MONITOR_URL/],
     ["invalid timeout", "worker", { AGENT_RELAY_TASK_TIMEOUT_MS: "0" }, /AGENT_RELAY_TASK_TIMEOUT_MS must be an integer/],
     ["invalid retention", "backup", { AGENT_RELAY_BACKUP_RETENTION: "1.5" }, /AGENT_RELAY_BACKUP_RETENTION must be an integer/]
   ];

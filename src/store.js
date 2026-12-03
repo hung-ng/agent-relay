@@ -20,11 +20,19 @@ import {
 const ADDRESSABLE_MESSAGE_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_REPLY_ID_LENGTH})`;
 const ADDRESSABLE_JOB_ID = `relay_addressable_id(id, CAST(id AS BLOB), ${MAX_ENCODED_ID_LENGTH})`;
 const MESSAGE_REPLY_ROUTE_IS_VALID = "(NOT relay_message_type_expects_reply(type) OR relay_addressable_agent_id(sender, CAST(sender AS BLOB)))";
+const AGENT_CAPABILITIES = `CASE WHEN ${readableTextSql("capabilities")} THEN capabilities END AS capabilities`;
+const AGENT_COLUMNS = `id, host_id, kind, ${AGENT_CAPABILITIES},
+  CASE WHEN ${readableTextSql("metadata")} THEN metadata END AS metadata, status, last_seen, created_at`;
 const now = () => new Date().toISOString();
 const staleAgentCutoff = (maxAgeMs = 45_000) => new Date(Date.now() - maxAgeMs).toISOString();
 
+function readableTextSql(column) {
+  // Detect raw NULs in SQLite before the driver can truncate the text it returns.
+  return `(typeof(${column}) = 'text' AND instr(${column}, char(0)) = 0)`;
+}
+
 function readableJsonSql(column) {
-  return `(typeof(${column}) = 'text' AND (json_valid(${column}) OR relay_readable_json(${column})))`;
+  return `(${readableTextSql(column)} AND (json_valid(${column}) OR relay_readable_json(${column})))`;
 }
 
 function tryParseJson(value) {
@@ -38,7 +46,7 @@ function tryParseJson(value) {
 
 function readAgentCapabilities(value) {
   const capabilities = tryParseJson(value);
-  return Array.isArray(capabilities) ? capabilities : [];
+  return Array.isArray(capabilities) && capabilities.every((capability) => typeof capability === "string") ? capabilities : [];
 }
 
 function effectiveAgentStatus(agent, cutoff) {
@@ -221,20 +229,20 @@ export class Store {
 
   getAgent(id) {
     validateAgentId(id);
-    const row = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(id);
+    const row = this.db.prepare(`SELECT ${AGENT_COLUMNS} FROM agents WHERE id = ?`).get(id);
     return row ? this.#agent(row) : null;
   }
 
   listAgents() {
     const cutoff = staleAgentCutoff();
-    return this.db.prepare("SELECT * FROM agents ORDER BY id").all()
+    return this.db.prepare(`SELECT ${AGENT_COLUMNS} FROM agents ORDER BY id`).all()
       .map((row) => this.#agent(row, effectiveAgentStatus(row, cutoff)));
   }
 
   findAgentForHost(hostId, capability, { kind = null } = {}) {
     validateIdentifier(hostId, "host_id");
     const rows = this.db.prepare(`
-      SELECT * FROM agents
+      SELECT ${AGENT_COLUMNS} FROM agents
       WHERE host_id = ? AND status = 'online' AND last_seen >= ? AND (? IS NULL OR kind = ?)
       ORDER BY last_seen DESC
     `).all(hostId, staleAgentCutoff(), kind, kind);
@@ -273,8 +281,10 @@ export class Store {
           completed_at = CASE WHEN attempts >= max_attempts THEN ? ELSE NULL END,
           started_at = NULL, claimed_by = NULL, claim_token = NULL
       WHERE status = 'running' AND target_agent IN (SELECT id FROM agents WHERE status = 'offline')
-      RETURNING *, CAST(created_at AS TEXT) AS recovery_order, ${ADDRESSABLE_JOB_ID} AS addressable
-    `).all(now()).filter((row) => row.addressable);
+      RETURNING *, CAST(created_at AS TEXT) AS recovery_order,
+        (${ADDRESSABLE_JOB_ID} AND ${readableTextSql("payload")}
+          AND (result IS NULL OR ${readableTextSql("result")})) AS publishable
+    `).all(now()).filter((row) => row.publishable);
     const jobs = [];
     rows.sort((left, right) => left.recovery_order.localeCompare(right.recovery_order));
     for (const row of rows) {
@@ -352,11 +362,13 @@ export class Store {
       ORDER BY created_at ASC
       LIMIT ?
     `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#message(row));
-    const agent = supportedJobsOnly ? this.db.prepare("SELECT capabilities, kind FROM agents WHERE id = ?").get(agentId) : null;
+    const agent = supportedJobsOnly
+      ? this.db.prepare(`SELECT ${AGENT_CAPABILITIES}, kind FROM agents WHERE id = ?`).get(agentId)
+      : null;
     if (supportedJobsOnly && !agent) return { messages, jobs: [] };
     const jobSupportFilter = agent ? `
       AND CASE
-        WHEN typeof(payload) <> 'text' THEN 0
+        WHEN NOT ${readableTextSql("payload")} THEN 0
         WHEN json_valid(payload) THEN relay_supports_job(:capabilities, :agentKind, required_capability, kind,
           payload -> '$.workflow', payload -> '$.execution_mode', NULL)
         ELSE relay_supports_job(:capabilities, :agentKind, required_capability, kind, NULL, NULL, payload)

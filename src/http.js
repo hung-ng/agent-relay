@@ -131,9 +131,10 @@ export async function requestJson(
       signal: requestSignal
     });
     if (!response.ok) {
+      const retryAfterMs = retryAfterDelayMs(response.headers?.get?.("Retry-After"));
       failedResponse = {
         status: response.status,
-        retryAt: retryAfterTime(response.headers?.get?.("Retry-After"))
+        retryAt: retryAfterMs === undefined ? undefined : performance.now() + retryAfterMs
       };
     }
     let value;
@@ -164,17 +165,17 @@ export async function requestJson(
 function attachHttpFailure(error, failure) {
   if (!failure) return error;
   error.status = failure.status;
-  if (failure.retryAt !== undefined) error.retryAfterMs = Math.max(0, failure.retryAt - Date.now());
+  if (failure.retryAt !== undefined) error.retryAfterMs = Math.max(0, Math.ceil(failure.retryAt - performance.now()));
   return error;
 }
 
 const MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
 
-function retryAfterTime(header) {
+function retryAfterDelayMs(header) {
   const value = header?.trim();
   if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
   const now = Date.now();
-  if (/^\d+$/.test(value)) return now + Number(value) * 1000;
 
   const match = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?<day>\d{2}) (?<month>[A-Z][a-z]{2}) (?<year>\d{4}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/.exec(value)
     ?? /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (?<day>\d{2})-(?<month>[A-Z][a-z]{2})-(?<year>\d{2}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/.exec(value)
@@ -200,5 +201,5 @@ function retryAfterTime(header) {
     date.setUTCFullYear(Number(year), monthIndex, monthDay);
   }
   if (date.getUTCMonth() !== monthIndex || date.getUTCDate() !== monthDay) return undefined;
-  return date.getTime() + (second === 60 ? 1000 : 0);
+  return Math.max(0, date.getTime() + (second === 60 ? 1000 : 0) - now);
 }

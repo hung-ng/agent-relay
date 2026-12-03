@@ -61,6 +61,7 @@ test("requestJson rejects malformed success responses and preserves HTTP errors"
 test("requestJson preserves delay seconds and HTTP dates on HTTP errors", async (t) => {
   const now = Date.UTC(2026, 0, 1);
   t.mock.timers.enable({ apis: ["Date"], now });
+  t.mock.method(performance, "now", () => 0);
   for (const [header, expected] of [
     ["3", 3000],
     ["Thu, 01 Jan 2026 00:00:03 GMT", 3000],
@@ -84,8 +85,18 @@ test("requestJson preserves delay seconds and HTTP dates on HTTP errors", async 
 });
 
 test("requestJson retains the remaining retry delay while reading an HTTP error body", async (t) => {
-  for (const stalled of [false, true]) await t.test(stalled ? "body times out" : "slow error body", async (t) => {
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 0, 1) });
+  const start = Date.UTC(2026, 0, 1);
+  const cases = [
+    { name: "slow error body", header: "2" },
+    { name: "body times out", header: "2", stalled: true },
+    { name: "wall clock moves forward", header: "2", jump: 3_600_000 },
+    { name: "wall clock moves backward", header: new Date(start + 2000).toUTCString(), jump: -3_600_000 }
+  ];
+  for (const { name, header, stalled = false, jump = 0 } of cases) await t.test(name, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+    t.mock.method(performance, "now", () => new Date().getTime() - start);
+    let wallOffset = 0;
+    t.mock.method(Date, "now", () => new Date().getTime() + wallOffset);
     const reading = Promise.withResolvers();
     const body = Promise.withResolvers();
     const pending = assert.rejects(requestJson("http://relay/v1/jobs/job", {
@@ -93,7 +104,7 @@ test("requestJson retains the remaining retry delay while reading an HTTP error 
       fetchImpl: async (_url, { signal }) => ({
         ok: false,
         status: 503,
-        headers: new Headers({ "Retry-After": "2" }),
+        headers: new Headers({ "Retry-After": header }),
         json() {
           signal.addEventListener("abort", () => body.reject(signal.reason), { once: true });
           reading.resolve();
@@ -108,6 +119,7 @@ test("requestJson retains the remaining retry delay while reading an HTTP error 
     });
 
     await reading.promise;
+    wallOffset = jump;
     t.mock.timers.tick(stalled ? 500 : 250);
     if (!stalled) body.resolve({ error: "unavailable" });
     await pending;

@@ -42,6 +42,14 @@ test("unreadable agent fields leave healthy workers visible and routable", (t) =
   assert.equal(raw.capabilities, "[");
   assert.equal(raw.metadata, "{");
 
+  for (const capabilities of ['["agent.task",{}]', '["agent.task"]\0damaged']) {
+    store.db.prepare("UPDATE agents SET capabilities = ?, metadata = ? WHERE id = ?")
+      .run(capabilities, '{"label":"wrong"}\0damaged', "unreadable");
+    assert.deepEqual(store.getAgent("unreadable").capabilities, []);
+    assert.deepEqual(store.getAgent("unreadable").metadata, {});
+    assert.equal(store.findAgentForHost("host", "agent.task").id, "healthy");
+    assert.deepEqual(pending().jobs, []);
+  }
   store.registerAgent({ id: "unreadable", hostId: "host", capabilities: ["agent.task"] });
   assert.deepEqual(pending().jobs, [{ id: job.id }]);
 });
@@ -517,6 +525,45 @@ test("unreadable messages cannot block worker replay or MCP inbox reads", (t) =>
   assert.deepEqual(store.getMessages("worker", 1).map(({ id }) => id), [valid.id]);
   assert.equal(store.db.prepare("SELECT count(*) AS count FROM messages WHERE payload IN ('{', '[')").get().count, 201);
   assert.throws(() => store.getMessage("unreadable-newest"), SyntaxError);
+});
+
+test("replay and inbox queries exclude stored JSON with raw NUL suffixes", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const worker = { id: "worker", hostId: "host", capabilities: ["agent.task"] };
+  store.registerAgent(worker);
+  const createMessage = (id) => store.createMessage({ id, sender: "operator", recipient: worker.id });
+  createMessage("invalid-oldest");
+  createMessage("valid-message");
+  createMessage("invalid-newest");
+  const dates = ["2001-01-01T00:00:00.000Z", "2001-01-02T00:00:00.000Z", "2001-01-03T00:00:00.000Z"];
+  const updateMessage = store.db.prepare("UPDATE messages SET payload = ?, created_at = ? WHERE id = ?");
+  for (const [id, timestamp] of [["invalid-oldest", dates[0]], ["invalid-newest", dates[2]]]) {
+    updateMessage.run('{"body":"wrong"}\0damaged', timestamp, id);
+  }
+  updateMessage.run(JSON.stringify({ body: "valid\0text" }), dates[1], "valid-message");
+
+  const createJob = (id) => store.createJob({
+    id, kind: "agent.task", requestedBy: "operator", targetAgent: worker.id, requiredCapability: "agent.task"
+  });
+  for (const id of ["invalid-payload", "invalid-result"]) {
+    createJob(id);
+    store.claimJob(id, worker.id);
+  }
+  store.db.prepare("UPDATE jobs SET payload = ?, created_at = ? WHERE id = 'invalid-payload'")
+    .run('{"prompt":"wrong"}\0damaged', dates[0]);
+  store.db.prepare("UPDATE jobs SET result = ?, created_at = ? WHERE id = 'invalid-result'")
+    .run('{"output":"wrong"}\0damaged', dates[1]);
+  store.db.exec("UPDATE agents SET status = 'offline'");
+  assert.deepEqual(store.requeueStaleJobs(), []);
+  store.registerAgent(worker);
+  createJob("valid-job");
+
+  const pending = store.getPendingWork(worker.id, 1, { idsOnly: true, supportedJobsOnly: true });
+  assert.deepEqual(pending, { messages: [{ id: "valid-message" }], jobs: [{ id: "valid-job" }] });
+  assert.equal(store.getPendingWork(worker.id, 1).jobs[0].id, "valid-job");
+  assert.equal(store.getPendingMessages(worker.id, 1)[0].id, "valid-message");
+  assert.equal(store.getMessages(worker.id, 1)[0].payload.body, "valid\0text");
 });
 
 test("replyable pending work skips unroutable legacy requests before limiting the batch", (t) => {

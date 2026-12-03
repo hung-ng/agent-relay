@@ -166,7 +166,7 @@ test("task wait respects Retry-After without retrying too soon", async (t) => {
   ]) await t.test(name, async (t) => {
     const previousExitCode = process.exitCode;
     t.after(() => { process.exitCode = previousExitCode; });
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+    enableRetryTimers(t, now);
     const output = t.mock.method(console, "log", () => {});
     const completed = { id: "job", status: "completed" };
     const attempts = [];
@@ -226,7 +226,7 @@ test("task wait honors Retry-After after an error body times out", async (t) => 
   const previousExitCode = process.exitCode;
   t.after(() => { process.exitCode = previousExitCode; });
   const now = Date.UTC(2026, 0, 1);
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  enableRetryTimers(t, now);
   const output = t.mock.method(console, "log", () => {});
   const completed = { id: "job", status: "completed" };
   const attempts = [];
@@ -450,7 +450,7 @@ test("task submission retries an ambiguous POST with the same durable ID", async
     const previousExitCode = process.exitCode;
     t.after(() => { process.exitCode = previousExitCode; });
     const now = Date.UTC(2026, 0, 1);
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+    enableRetryTimers(t, now);
     await flushTimers();
     const output = t.mock.method(console, "log", () => {});
     const diagnostics = t.mock.method(console, "error", () => {});
@@ -577,7 +577,7 @@ test("task cancel retries an ambiguous response for the same durable job", async
     const previousExitCode = process.exitCode;
     t.after(() => { process.exitCode = previousExitCode; });
     const now = Date.UTC(2026, 0, 1);
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+    enableRetryTimers(t, now);
     const output = t.mock.method(console, "log", () => {});
     const diagnostics = t.mock.method(console, "error", () => {});
     const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
@@ -672,4 +672,9 @@ function dispatchToRelay(app, url, { method, headers, body }) {
     });
     app.server.emit("request", request, reply);
   });
+}
+
+function enableRetryTimers(t, start) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+  t.mock.method(performance, "now", () => Date.now() - start);
 }
