@@ -207,6 +207,199 @@ test("CLI replaces an output symlink without changing its target", async (t) => 
   lintPlist(t, context.output);
 });
 
+test("CLI refuses to overwrite an entry used by its input template", async (t) => {
+  for (const alias of ["same path", "symlinked parent", "template symlink", "output is a parent symlink", "case alias with multiple links"]) await t.test(alias, async (t) => {
+    const context = await fixture(t);
+    const contents = await readFile(path.join(templateDirectory, "server.plist.template"), "utf8");
+    const original = path.join(context.temporary, "source.template");
+    await writeFile(original, contents);
+    let template = original;
+    let output = original;
+    if (alias === "symlinked parent") {
+      const directory = path.join(context.root, "alias");
+      await symlink(context.temporary, directory, "dir");
+      output = path.join(directory, path.basename(original));
+    }
+    if (alias === "template symlink") {
+      template = path.join(context.temporary, "source-link.template");
+      await symlink(original, template);
+    }
+    if (alias === "output is a parent symlink") {
+      output = path.join(context.root, "templates");
+      await symlink(context.temporary, output, "dir");
+      template = path.join(context.temporary, "source-link.template");
+      await symlink(path.join(output, path.basename(original)), template);
+    }
+    if (alias === "case alias with multiple links") {
+      output = path.join(context.temporary, "SOURCE.TEMPLATE");
+      if (!await stat(output).catch((error) => { if (error.code !== "ENOENT") throw error; })) {
+        return t.skip("case-sensitive filesystem");
+      }
+      await link(original, path.join(context.temporary, "second.template"));
+    }
+
+    const result = render(context, "server", {}, [template, output]);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /output must differ from the input template/);
+    assert.equal(await readFile(template, "utf8"), contents);
+    await assert.rejects(stat(path.join(context.root, "data")), { code: "ENOENT" });
+  });
+});
+
+test("CLI can replace a separate output hard link or symlink to the template", async (t) => {
+  for (const linkType of ["hard link", "symlink"]) await t.test(linkType, async (t) => {
+    const context = await fixture(t);
+    const contents = await readFile(path.join(templateDirectory, "server.plist.template"), "utf8");
+    const template = path.join(context.temporary, "source.template");
+    await writeFile(template, contents);
+    await mkdir(path.dirname(context.output));
+    await (linkType === "hard link" ? link : symlink)(template, context.output);
+
+    succeeded(render(context, "server", {}, [template, context.output]));
+    assert.equal(await readFile(template, "utf8"), contents);
+    lintPlist(t, context.output);
+  });
+});
+
+test("CLI refuses to publish a monitor plist at its configured token path", async (t) => {
+  for (const alias of ["default token path", "token symlink", "dangling token symlink", "case-only missing token", "output is a parent symlink"]) {
+    await t.test(alias, async (t) => {
+      const context = await fixture(t);
+      const template = path.join(templateDirectory, "monitor.plist.template");
+      const data = path.join(context.root, "data");
+      const output = alias === "default token path" ? path.join(data, "agent-relay.token") : context.output;
+      let tokenFile;
+      const tokenExists = ["default token path", "token symlink", "output is a parent symlink"].includes(alias);
+      if (alias === "default token path" || alias === "token symlink") {
+        await mkdir(path.dirname(output));
+        await writeFile(output, "synthetic-token\n");
+      }
+      if (alias.endsWith("symlink")) {
+        tokenFile = path.join(context.temporary, "relay.token");
+        await symlink(output, tokenFile);
+      }
+      if (alias === "case-only missing token") tokenFile = path.join(path.dirname(output), "RENDERED.PLIST");
+      if (alias === "output is a parent symlink") {
+        const tokenDirectory = path.join(context.temporary, "tokens");
+        await mkdir(tokenDirectory);
+        await mkdir(path.dirname(output));
+        await writeFile(path.join(tokenDirectory, "relay.token"), "synthetic-token\n");
+        await symlink(tokenDirectory, output, "dir");
+        tokenFile = path.join(output, "relay.token");
+      }
+      const filesBefore = await readdir(context.root);
+
+      const result = render(context, "monitor", { AGENT_RELAY_TOKEN_FILE: tokenFile, AGENT_RELAY_TOKEN: "test-override" }, [template, output]);
+      assert.ifError(result.error);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /output must differ from AGENT_RELAY_TOKEN_FILE/);
+      if (tokenExists) assert.equal(await readFile(tokenFile ?? output, "utf8"), "synthetic-token\n");
+      else await assert.rejects(stat(output), { code: "ENOENT" });
+      assert.deepEqual(await readdir(context.root), filesBefore);
+      await assert.rejects(stat(path.join(data, "logs")), { code: "ENOENT" });
+    });
+  }
+});
+
+test("CLI refuses to create a directory at the monitor token's path", async (t) => {
+  for (const directory of ["output parent", "data directory", "log directory", "through a dangling parent link"]) {
+    await t.test(directory, async (t) => {
+      const context = await fixture(t);
+      const pathToCreate = path.join(context.temporary, "new", "relay.token");
+      const overrides = { AGENT_RELAY_TOKEN_FILE: pathToCreate, AGENT_RELAY_TOKEN: "test-override" };
+      let output = context.output;
+      if (directory === "data directory") overrides.AGENT_RELAY_DATA = path.join(pathToCreate, "data");
+      else if (directory === "log directory") overrides.AGENT_RELAY_LOG_DIR = pathToCreate;
+      else output = path.join(pathToCreate, "monitor.plist");
+      if (directory === "through a dangling parent link") {
+        const parentLink = path.join(context.root, "token-directory");
+        await symlink(path.dirname(pathToCreate), parentLink, "dir");
+        overrides.AGENT_RELAY_TOKEN_FILE = path.join(parentLink, path.basename(pathToCreate));
+      }
+
+      const result = render(context, "monitor", overrides, [path.join(templateDirectory, "monitor.plist.template"), output]);
+      assert.ifError(result.error);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /directory must differ from AGENT_RELAY_TOKEN_FILE/);
+      await assert.rejects(stat(pathToCreate), { code: "ENOENT" });
+      await assert.rejects(stat(path.join(context.root, "data")), { code: "ENOENT" });
+      await assert.rejects(stat(output), { code: "ENOENT" });
+    });
+  }
+});
+
+test("CLI refuses to send monitor stdout or stderr to its token file", async (t) => {
+  for (const alias of ["stdout", "stderr", "hard link", "shared dangling target", "planned log directory"]) {
+    await t.test(alias, async (t) => {
+      const context = await fixture(t);
+      const data = path.join(context.root, "data");
+      const logs = path.join(context.temporary, "logs & more");
+      const stream = alias === "stderr" ? "stderr" : "stdout";
+      const logFile = path.join(logs, `monitor.${stream}.log`);
+      await mkdir(path.dirname(context.output));
+      await writeFile(context.output, previousPlist);
+      let tokenFile;
+      if (alias === "planned log directory") {
+        await symlink(data, logs, "dir");
+        tokenFile = path.join(data, path.basename(logFile));
+      } else {
+        await mkdir(logs);
+        tokenFile = ["stdout", "stderr"].includes(alias) ? logFile : path.join(logs, "relay.token");
+        if (alias === "shared dangling target") {
+          await symlink("missing", tokenFile);
+          await symlink("missing", logFile);
+        } else {
+          await writeFile(tokenFile, "synthetic-token\n");
+          if (alias === "hard link") await link(tokenFile, logFile);
+        }
+      }
+
+      const result = render(context, "monitor", { AGENT_RELAY_LOG_DIR: logs, AGENT_RELAY_TOKEN_FILE: tokenFile });
+      assert.ifError(result.error);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, new RegExp(`${stream === "stderr" ? "StandardErrorPath" : "StandardOutPath"}: must differ from AGENT_RELAY_TOKEN_FILE`));
+      assert.equal(await readFile(context.output, "utf8"), previousPlist);
+      await assert.rejects(stat(data), { code: "ENOENT" });
+      if (["shared dangling target", "planned log directory"].includes(alias)) {
+        await assert.rejects(stat(tokenFile), { code: "ENOENT" });
+      } else {
+        assert.equal(await readFile(tokenFile, "utf8"), "synthetic-token\n");
+      }
+    });
+  }
+});
+
+test("CLI rechecks the token path immediately before installing a monitor plist", async (t) => {
+  const context = await fixture(t);
+  const directory = path.dirname(context.output);
+  await mkdir(directory);
+  await writeFile(context.output, previousPlist);
+  const tokenFile = path.join(context.temporary, "relay.token");
+  const temporaryPrefix = path.join(directory, `.${path.basename(context.output)}.`);
+  const hook = `
+    import files from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const open = files.open;
+    files.open = async (filename, ...args) => {
+      if (filename.startsWith(${JSON.stringify(temporaryPrefix)})) {
+        await files.symlink(${JSON.stringify(context.output)}, ${JSON.stringify(tokenFile)});
+      }
+      return open(filename, ...args);
+    };
+    syncBuiltinESMExports();
+  `;
+  const result = render(context, "monitor", {
+    AGENT_RELAY_TOKEN_FILE: tokenFile,
+    NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}`
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /output must differ from AGENT_RELAY_TOKEN_FILE/);
+  assert.equal(await readFile(context.output, "utf8"), previousPlist);
+  assert.deepEqual(await readdir(directory), ["rendered.plist"]);
+});
+
 test("CLI rejects missing and unknown placeholders before creating directories", async (t) => {
   const context = await fixture(t);
   const missing = render(context, "worker", { HOST_ID: undefined });

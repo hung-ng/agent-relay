@@ -1477,6 +1477,234 @@ function healthyMonitorOptions(logFile, stateFile) {
   };
 }
 
+test("monitor rejects log aliases for its state and SQLite lock", async (t) => {
+  for (const [target, alias] of [
+    ["state", "direct"], ["state", "symlink"], ["state", "hard link"], ["state", "hard link with trailing separator"],
+    ["lock", "direct"], ["lock", "symlink"], ["lock", "hard link"]
+  ]) {
+    await t.test(`${target} through ${alias}`, async (t) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-output-alias-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const stateFile = path.join(root, "monitor-state.json");
+      const lockFile = path.join(root, ".monitor-state.json.lock.sqlite");
+      await runMonitor(healthyMonitorOptions(path.join(root, "monitor.log"), stateFile));
+      const state = await readFile(stateFile);
+      const lock = await readFile(lockFile);
+      const protectedFile = target === "state" ? stateFile : lockFile;
+      const logFile = alias === "direct" ? protectedFile : path.join(root, "alias.log");
+      if (alias === "symlink") await symlink(protectedFile, logFile);
+      if (alias.startsWith("hard link")) await link(protectedFile, logFile);
+      const configuredState = alias.endsWith("trailing separator") ? `${stateFile}${path.sep}` : stateFile;
+
+      await assert.rejects(runMonitor(healthyMonitorOptions(logFile, configuredState)), /monitor log must differ/);
+      assert.deepEqual(await readFile(stateFile), state);
+      assert.deepEqual(await readFile(lockFile), lock);
+    });
+  }
+});
+
+test("monitor rejects a dangling log symlink to the future state file", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-dangling-log-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateFile = path.join(root, "monitor-state.json");
+  const logFile = path.join(root, "monitor.log");
+  await symlink("next.log", logFile);
+  await symlink(path.basename(stateFile), path.join(root, "next.log"));
+
+  await assert.rejects(runMonitor(healthyMonitorOptions(logFile, stateFile)), /monitor log must differ/);
+  await assert.rejects(access(stateFile), { code: "ENOENT" });
+  await assert.rejects(access(path.join(root, ".monitor-state.json.lock.sqlite")), { code: "ENOENT" });
+});
+
+test("monitor distinguishes new output directories reached through a symlink and dot-dot", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-physical-output-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = path.join(root, "physical", "child");
+  await mkdir(target, { recursive: true });
+  await symlink(target, path.join(root, "alias"), "dir");
+  const stateFile = `${root}${path.sep}alias${path.sep}..${path.sep}new${path.sep}result.json`;
+  const logFile = path.join(root, "new", "result.json");
+
+  await runMonitor(healthyMonitorOptions(logFile, stateFile));
+  const state = JSON.parse(await readFile(path.join(root, "physical", "new", "result.json"), "utf8"));
+  assert.equal(state.check_sequence, 1);
+  assert.equal(JSON.parse(await readFile(logFile, "utf8")).status, "ok");
+});
+
+test("monitor reserves its SQLite lock sidecar paths for SQLite", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-lock-sidecar-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateFile = path.join(root, "monitor-state.json");
+  for (const suffix of ["-journal", "-wal", "-shm"]) {
+    const logFile = path.join(root, `.monitor-state.json.lock.sqlite${suffix}`);
+    await assert.rejects(runMonitor(healthyMonitorOptions(logFile, stateFile)), /monitor log must differ/);
+  }
+  assert.deepEqual(await readdir(root), []);
+});
+
+test("monitor keeps the configured token separate from its output files", async (t) => {
+  for (const [output, alias] of [
+    ["log", "direct"], ["log", "symlink"], ["log", "hard link"],
+    ["state", "direct"], ["state", "token symlink"], ["lock", "direct"],
+    ["journal", "direct"], ["wal", "direct"], ["shm", "direct"]
+  ]) {
+    await t.test(`${output} through ${alias}`, async (t) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-token-alias-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const logFile = path.join(root, "monitor.log");
+      const stateFile = path.join(root, "monitor-state.json");
+      const lockFile = path.join(root, ".monitor-state.json.lock.sqlite");
+      const outputs = { log: logFile, state: stateFile, lock: lockFile, journal: `${lockFile}-journal`, wal: `${lockFile}-wal`, shm: `${lockFile}-shm` };
+      const target = outputs[output];
+      const tokenFile = alias === "direct" ? target : path.join(root, "relay.token");
+      await writeFile(alias === "token symlink" ? target : tokenFile, "synthetic-token\n", { mode: 0o640 });
+      if (alias === "symlink") await symlink(tokenFile, target);
+      if (alias === "hard link") await link(tokenFile, target);
+      if (alias === "token symlink") await symlink(target, tokenFile);
+      const filesBefore = await readdir(root);
+      const modeBefore = (await stat(tokenFile)).mode;
+
+      await assert.rejects(runMonitor({ ...healthyMonitorOptions(logFile, stateFile), tokenFile }), /monitor token file must differ/);
+      assert.equal(await readFile(tokenFile, "utf8"), "synthetic-token\n");
+      assert.equal((await stat(tokenFile)).mode, modeBefore);
+      assert.deepEqual(await readdir(root), filesBefore);
+    });
+  }
+});
+
+test("monitor rejects future outputs that would create a token file", async (t) => {
+  for (const alias of ["log points to token", "token points to state", "log and token share a target", "case-only state path"]) {
+    await t.test(alias, async (t) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-dangling-token-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const logFile = path.join(root, "monitor.log");
+      const stateFile = path.join(root, "monitor-state.json");
+      const tokenFile = path.join(root, alias === "case-only state path" ? "MONITOR-STATE.JSON" : "relay.token");
+      if (alias === "log points to token") await symlink(path.basename(tokenFile), logFile);
+      if (alias === "token points to state") await symlink(path.basename(stateFile), tokenFile);
+      if (alias === "log and token share a target") {
+        await symlink("missing", logFile);
+        await symlink("missing", tokenFile);
+      }
+      const filesBefore = await readdir(root);
+
+      await assert.rejects(runMonitor({ ...healthyMonitorOptions(logFile, stateFile), tokenFile }), /monitor token file must differ/);
+      assert.deepEqual(await readdir(root), filesBefore);
+    });
+  }
+});
+
+test("monitor rechecks token conflicts after the relay responds", async (t) => {
+  for (const output of ["log", "state"]) {
+    await t.test(output, async (t) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-redirected-token-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const logFile = path.join(root, "monitor.log");
+      const stateFile = path.join(root, "monitor-state.json");
+      const tokenFile = path.join(root, "relay.token");
+      const options = healthyMonitorOptions(logFile, stateFile);
+      await runMonitor({ ...options, tokenFile });
+      const previousLog = await readFile(logFile);
+      const previousState = await readFile(stateFile);
+
+      await assert.rejects(runMonitor({
+        ...options, tokenFile,
+        async fetchImpl(url) {
+          if (new URL(url).pathname === "/healthz") await symlink(output === "log" ? logFile : stateFile, tokenFile);
+          return options.fetchImpl(url);
+        }
+      }), /monitor token file must differ/);
+      assert.deepEqual(await readFile(logFile), previousLog);
+      assert.deepEqual(await readFile(stateFile), previousState);
+    });
+  }
+});
+
+test("monitor preserves saved state when the log is redirected during a check", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-redirected-log-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateFile = path.join(root, "monitor-state.json");
+  const options = healthyMonitorOptions(path.join(root, "monitor.log"), stateFile);
+  await runMonitor(options);
+  const previous = await readFile(stateFile);
+  const logFile = path.join(root, "redirected.log");
+
+  await assert.rejects(runMonitor({
+    ...options, logFile,
+    async fetchImpl(url) {
+      if (new URL(url).pathname === "/healthz") await symlink(stateFile, logFile);
+      return options.fetchImpl(url);
+    }
+  }), /monitor log must differ/);
+  assert.deepEqual(await readFile(stateFile), previous);
+});
+
+test("monitor verifies the opened log before writing", async (t) => {
+  for (const redirect of ["state", "token"]) await t.test(redirect, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-output-open-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const stateFile = path.join(root, "monitor-state.json");
+    const logFile = path.join(root, "monitor.log");
+    const tokenFile = path.join(root, "relay.token");
+    await writeFile(tokenFile, "synthetic-token\n");
+    await runMonitor({ ...healthyMonitorOptions(logFile, stateFile), tokenFile });
+    const previous = await readFile(stateFile);
+    const script = new URL("../scripts/monitor-relay.mjs", import.meta.url).href;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+import assert from 'node:assert/strict';
+import files from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { runMonitor } from ${JSON.stringify(script)};
+const logFile = ${JSON.stringify(logFile)};
+const stateFile = ${JSON.stringify(stateFile)};
+const tokenFile = ${JSON.stringify(tokenFile)};
+const open = files.open;
+files.open = async (filename, ...args) => {
+  if (filename === logFile) {
+    await files.rename(logFile, ${JSON.stringify(`${logFile}.old`)});
+    await files.symlink(${redirect === "state" ? "stateFile" : "tokenFile"}, logFile);
+  }
+  return open(filename, ...args);
+};
+syncBuiltinESMExports();
+await assert.rejects(runMonitor({
+  baseUrl: 'http://relay', token: 'unused', expectedAgentId: 'probe@test', logFile, stateFile, tokenFile,
+  fetchImpl: async (url) => new URL(url).pathname === '/v1/agents'
+    ? Response.json({ agents: [{ id: 'probe@test', status: 'online', capabilities: ['network.probe'] }] })
+    : Response.json({ ok: true, service: 'agent-relay' })
+}), /monitor ${redirect === "state" ? "log" : "token file"} must differ/);
+`], { encoding: "utf8", timeout: 3000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(await readFile(stateFile), previous);
+    assert.equal(await readFile(tokenFile, "utf8"), "synthetic-token\n");
+    assert.match(await readFile(`${logFile}.old`, "utf8"), /"status":"ok"/);
+  });
+});
+
+test("monitor rechecks the token path before installing the state file", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-token-install-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateFile = path.join(root, "monitor-state.json");
+  const tokenFile = path.join(root, "relay.token");
+  const options = { ...healthyMonitorOptions(path.join(root, "monitor.log"), stateFile), tokenFile };
+  await runMonitor(options);
+  const previous = await readFile(stateFile);
+
+  const handle = await open(stateFile, "r");
+  const prototype = Object.getPrototypeOf(handle);
+  await handle.close();
+  const sync = prototype.sync;
+  t.mock.method(prototype, "sync", async function () {
+    await sync.call(this);
+    await symlink(stateFile, tokenFile);
+  }, { times: 1 });
+
+  await assert.rejects(runMonitor(options), /monitor token file must differ/);
+  assert.deepEqual(await readFile(stateFile), previous);
+  assert.ok((await readdir(root)).every((filename) => !filename.endsWith(".tmp")));
+});
+
 test("monitor preserves the newer result across processes and a backward clock change", { timeout: 5000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-order-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1742,7 +1970,9 @@ test("monitor appends its result when state sequencing is unavailable", async (t
   await writeFile(blocked, "file in the way");
 
   await assert.rejects(runMonitor(healthyMonitorOptions(logFile, path.join(blocked, "monitor-state.json"))), { code: "EEXIST" });
-  assert.equal(JSON.parse(await readFile(logFile, "utf8")).status, "ok");
+  await assert.rejects(runMonitor(healthyMonitorOptions(logFile, path.join(root, "a".repeat(300)))), { code: "ENAMETOOLONG" });
+  const statuses = (await readFile(logFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line).status);
+  assert.deepEqual(statuses, ["ok", "ok"]);
 });
 
 test("monitor prints and records deeply nested legacy agent metadata", async (t) => {

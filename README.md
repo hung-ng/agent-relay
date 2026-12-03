@@ -241,7 +241,7 @@ GitHub Actions runs these checks on pushes and pull requests across Node 22, 24,
 
 ## Run with launchd
 
-The repository includes parameterized templates and environment examples in `deploy/launchd`. Render each template with the values for that machine. The renderer writes a private plist and refuses to render when a required value is missing.
+The repository includes parameterized templates and environment examples in `deploy/launchd`. Render each template with the values for that machine. The renderer writes a private plist and refuses to render when a required value is missing. It rejects plist output and launchd log paths that could overwrite the input template. For the monitor, it also protects `AGENT_RELAY_TOKEN_FILE` from plist output, launchd logs, and directory creation.
 
 ```bash
 export AGENT_RELAY_ROOT="$PWD"
@@ -278,6 +278,8 @@ Before using a remote worker, choose the server bind address, private URL, port,
 The server can also run a daily SQLite backup and a minute-by-minute monitor. Render `backup.plist.template` and `monitor.plist.template` with the same `AGENT_RELAY_ROOT`, `AGENT_RELAY_DATA`, and `AGENT_RELAY_LOG_DIR` values. Set `AGENT_RELAY_BACKUP_RETENTION` to the number of daily copies to keep. The monitor checks `/healthz`, `/readyz`, and the expected online worker capability, then records its last result in `data/monitor-state.json`.
 
 The rendered monitor follows `AGENT_RELAY_HOST` and `AGENT_RELAY_PORT` unless `AGENT_RELAY_MONITOR_URL` is set. A wildcard bind uses the matching IPv4 or IPv6 loopback address. The monitor checks all three endpoints concurrently with a ten-second request timeout and requires successful health and readiness payloads. Concurrent checks each append a log entry. The monitor updates its state file atomically with the result of the most recently started check that has finished. It records the check order as `check_sequence` and uses a private SQLite file beside the state file, named `.monitor-state.json.lock.sqlite` by default. Each check verifies the identity of the state directory and lock file when acquiring the lock and before publishing. SQLite opens the prepared lock as an existing file.
+
+The monitor log must use a separate path from the state JSON, the SQLite lock, and its sidecar files. All monitor outputs must also be separate from `AGENT_RELAY_TOKEN_FILE`, even when `AGENT_RELAY_TOKEN` supplies the token. For a missing token file, the monitor treats differences in case or Unicode normalization as potential aliases. It checks for aliases again when it opens the log and publishes state.
 
 A SQLite lock prevents overlapping backups and releases automatically if the backup process exits or crashes. The backup checks that the lock file still has the same identity before publishing and pruning snapshots. If it detects a replacement lock, a later backup can clean up any abandoned partial after acquiring the lock. If the caller disconnects during the file copy, the backup stops copying and attempts to remove its temporary files before releasing the lock.
 

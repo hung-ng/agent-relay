@@ -7,10 +7,14 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { jsonExceedsDepth } from "../src/body.js";
 import { assertRelayCheck, normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "../src/http.js";
-import { preparePrivateLockFile, writePrivateFile } from "../src/files.js";
+import {
+  fileConflictsWithPaths, fileIdentityMatches, ignoreUnavailableMetadata, pathInResolvedDirectory,
+  preparePrivateLockFile, sameFileIdentity, symlinkLocations, writePrivateFile
+} from "../src/files.js";
 
 const STATE_LOCK_TIMEOUT_MS = 5_000;
 const STATE_LOCK_RETRY_MS = 20;
+const OUTPUT_COLLISION = "EMONITOROUTPUTCOLLISION";
 
 export async function checkRelay({
   baseUrl = process.env.AGENT_RELAY_MONITOR_URL ?? "http://127.0.0.1:8787",
@@ -57,8 +61,13 @@ export async function runMonitor({
   fetchImpl = fetch,
   timeoutMs = 10_000
 } = {}) {
+  const stateFiles = monitorStateFiles(stateFile);
+  await assertSeparateMonitorOutputs(logFile, stateFiles, tokenFile);
   const resolvedToken = token || await readTokenFile(tokenFile).catch(() => "");
-  const check = await reserveCheck(stateFile).catch((error) => ({ checkedAt: new Date().toISOString(), error }));
+  const check = await reserveCheck(stateFile, tokenFile).catch((error) => {
+    if (error.code === OUTPUT_COLLISION) throw error;
+    return { checkedAt: new Date().toISOString(), error };
+  });
   const checkFields = { checked_at: check.checkedAt, check_sequence: check.sequence };
   const errors = [];
   let result;
@@ -71,10 +80,14 @@ export async function runMonitor({
     event = { ...checkFields, status: "error", error: error.message };
   }
 
-  const writes = await Promise.allSettled([
-    appendLog(logFile, event),
-    check.error ? Promise.reject(check.error) : publishState(stateFile, event, check.location)
-  ]);
+  let log;
+  let logError;
+  try { log = await openMonitorLog(logFile, stateFiles, tokenFile, check.location?.lock); }
+  catch (error) { logError = error; }
+  const pendingWrites = [logError ? Promise.reject(logError) : appendLog(log, event)];
+  if (check.error) pendingWrites.push(Promise.reject(check.error));
+  else if (logError?.code !== OUTPUT_COLLISION) pendingWrites.push(publishState(stateFile, tokenFile, event, check.location));
+  const writes = await Promise.allSettled(pendingWrites);
   for (const write of writes) {
     if (write.status === "rejected") errors.push(write.reason);
   }
@@ -92,8 +105,8 @@ async function readTokenFile(filename) {
   } finally { await handle.close(); }
 }
 
-async function reserveCheck(stateFile) {
-  return withStateTransaction(stateFile, async (database, { statePath, location }) => {
+async function reserveCheck(stateFile, tokenFile) {
+  return withStateTransaction(stateFile, tokenFile, async (database, { statePath, location }) => {
     database.exec(`
       CREATE TABLE IF NOT EXISTS monitor_checks (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -110,12 +123,13 @@ async function reserveCheck(stateFile) {
   });
 }
 
-async function publishState(stateFile, event, location) {
-  await withStateTransaction(stateFile, async (_database, { statePath, checkLocation }) => {
+async function publishState(stateFile, tokenFile, event, location) {
+  await withStateTransaction(stateFile, tokenFile, async (_database, { statePath, checkLocation }) => {
     if ((await readStateSequence(statePath)) >= event.check_sequence) return;
     const state = stringifyRelayJson(event, jsonExceedsDepth(event) ? undefined : 2);
     await writePrivateFile(statePath, `${state}\n`, {
       async install(temporary, destination) {
+        await assertSeparateTokenFile(tokenFile, [destination]);
         await checkLocation();
         await rename(temporary, destination);
       }
@@ -134,18 +148,20 @@ async function readStateSequence(stateFile) {
   }
 }
 
-async function withStateTransaction(stateFile, operation, expected) {
+async function withStateTransaction(stateFile, tokenFile, operation, expected) {
   const configuredDirectory = path.dirname(stateFile);
   if (expected) await assertStateIdentity(stat, configuredDirectory, expected.directory, "directory");
   else await mkdir(configuredDirectory, { recursive: true, mode: 0o700 });
   const directory = await realpath(configuredDirectory);
   const statePath = path.join(directory, path.basename(stateFile));
-  const filename = path.join(directory, `.${path.basename(stateFile)}.lock.sqlite`);
+  const filename = stateLockPath(statePath);
+  const stateFiles = monitorStateFiles(statePath);
   const directoryIdentity = expected?.directory ?? await stat(directory, { bigint: true });
   const checkDirectory = async () => {
     await assertStateIdentity(stat, directory, directoryIdentity, "directory");
     if (configuredDirectory !== directory) await assertStateIdentity(stat, configuredDirectory, directoryIdentity, "directory");
   };
+  await assertSeparateTokenFile(tokenFile, stateFiles);
   await checkDirectory();
   const lockIdentity = expected?.lock ?? preparePrivateLockFile(filename, "monitor state lock");
   const location = { directory: directoryIdentity, lock: lockIdentity };
@@ -171,6 +187,7 @@ async function withStateTransaction(stateFile, operation, expected) {
     database.exec("PRAGMA busy_timeout = 0");
     const deadline = performance.now() + STATE_LOCK_TIMEOUT_MS;
     for (;;) {
+      await assertSeparateTokenFile(tokenFile, stateFiles);
       await checkLocation();
       try {
         database.exec("BEGIN EXCLUSIVE");
@@ -203,13 +220,61 @@ async function assertStateIdentity(readStat, filename, expected, kind) {
   return current;
 }
 
-async function appendLog(logFile, event) {
+function stateLockPath(stateFile) {
+  const directory = path.dirname(stateFile);
+  const separator = directory.endsWith(path.sep) ? "" : path.sep;
+  return `${directory}${separator}.${path.basename(stateFile)}.lock.sqlite`;
+}
+
+function monitorStateFiles(stateFile) {
+  const lockFile = stateLockPath(stateFile);
+  return [stateFile, lockFile, `${lockFile}-journal`, `${lockFile}-wal`, `${lockFile}-shm`];
+}
+
+function outputCollision() {
+  return Object.assign(new Error("monitor log must differ from the state file and its SQLite lock files"), { code: OUTPUT_COLLISION });
+}
+
+function tokenCollision() {
+  return Object.assign(new Error("monitor token file must differ from the log, state file, and SQLite lock files"), { code: OUTPUT_COLLISION });
+}
+
+async function assertSeparateTokenFile(tokenFile, outputPaths) {
+  if (await fileConflictsWithPaths(tokenFile, outputPaths)) throw tokenCollision();
+}
+
+async function assertSeparateMonitorOutputs(logFile, stateFiles, tokenFile, reservedLock) {
+  const statePaths = await Promise.all(stateFiles.map(pathInResolvedDirectory));
+  const logPaths = await symlinkLocations(logFile);
+  const logIdentity = await stat(logFile, { bigint: true }).catch(ignoreUnavailableMetadata);
+  if (statePaths.some((filename) => logPaths.has(filename)) ||
+      sameFileIdentity(logIdentity, reservedLock) || await fileIdentityMatches(logIdentity, statePaths)) {
+    throw outputCollision();
+  }
+  await assertSeparateTokenFile(tokenFile, [...logPaths, ...statePaths]);
+}
+
+async function openMonitorLog(logFile, stateFiles, tokenFile, reservedLock) {
+  await assertSeparateMonitorOutputs(logFile, stateFiles, tokenFile, reservedLock);
   await mkdir(path.dirname(logFile), { recursive: true, mode: 0o700 });
-  const line = Buffer.from(`${stringifyRelayJson(event)}\n`);
   // A log pipe without a reader must not keep the scheduled check running.
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NONBLOCK;
   const handle = await open(logFile, flags, 0o600);
   try {
+    const paths = await Promise.all(stateFiles.map(pathInResolvedDirectory));
+    const identity = await handle.stat({ bigint: true });
+    if (sameFileIdentity(identity, reservedLock) || await fileIdentityMatches(identity, paths)) throw outputCollision();
+    if (await fileIdentityMatches(identity, [tokenFile])) throw tokenCollision();
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+async function appendLog(handle, event) {
+  try {
+    const line = Buffer.from(`${stringifyRelayJson(event)}\n`);
     // One append keeps concurrent writes from splitting a JSON log record.
     const { bytesWritten } = await handle.write(line);
     if (bytesWritten !== line.length) throw new Error("monitor log record was only partially written");

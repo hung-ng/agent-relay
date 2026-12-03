@@ -2,11 +2,14 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { constants } from "node:fs";
-import { access, lstat, mkdir, open, readFile, readlink, realpath, stat } from "node:fs/promises";
+import { access, lstat, mkdir, open, readFile, readlink, realpath, rename, stat } from "node:fs/promises";
 import { isIP } from "node:net";
 import { domainToASCII } from "node:url";
 import { promisify } from "node:util";
-import { writePrivateFile } from "../src/files.js";
+import {
+  fileConflictsWithPaths, foldFilePath, ignoreUnavailableMetadata, pathInResolvedDirectory,
+  sameFileIdentity, symlinkLocations, writePrivateFile
+} from "../src/files.js";
 import { normalizeRelayBaseUrl } from "../src/http.js";
 import { validateAgentId } from "../src/identifiers.js";
 import { defaultWorkerCapabilities } from "../src/routing.js";
@@ -102,16 +105,34 @@ async function main() {
     if (template.includes(`@@AGENT_RELAY_DATA@@/${suffix}`)) directories.add(path.join(data, suffix));
   }
   const plannedDirectories = [];
+  const missingDirectories = [];
   for (const directory of [...directories, path.dirname(outputPath)]) {
-    plannedDirectories.push((await validateDirectory(directory, { plannedDirectories })).realPath);
+    const { realPath, missing } = await validateDirectory(directory, { plannedDirectories });
+    plannedDirectories.push(realPath);
+    if (missing) missingDirectories.push(realPath);
   }
   const output = await lstat(outputPath).catch((error) => { if (error.code !== "ENOENT") throw error; });
   if (output?.isDirectory()) throw new Error("output must be a file");
 
+  const protectedFiles = [{ filename: templatePath, description: "the input template" }];
+  if (names.has("AGENT_RELAY_TOKEN_FILE")) {
+    const tokenFile = values.AGENT_RELAY_TOKEN_FILE;
+    protectedFiles.push({ filename: tokenFile, description: "AGENT_RELAY_TOKEN_FILE" });
+    await assertSeparateTokenDirectory(tokenFile, missingDirectories);
+  }
+  await assertSeparatePlistOutput(outputPath, protectedFiles);
   const rendered = template.replace(placeholders, (_, name) => escapeXml(values[name]));
-  await validateLogPaths(rendered, plannedDirectories);
+  const logs = await validateLogPaths(rendered, plannedDirectories, protectedFiles);
   for (const directory of directories) await mkdir(directory, { recursive: true, mode: 0o700 });
-  await writePrivateFile(outputPath, rendered);
+  await writePrivateFile(outputPath, rendered, {
+    async install(temporary, destination) {
+      for (const { field, filename } of logs) {
+        await assertSeparateLogPath(field, await symlinkLocations(filename), protectedFiles);
+      }
+      await assertSeparatePlistOutput(destination, protectedFiles);
+      await rename(temporary, destination);
+    }
+  });
   console.log(`wrote ${outputPath}`);
 }
 
@@ -192,19 +213,68 @@ function linkTarget(parent, target) {
   return path.isAbsolute(target) ? target : `${parent}${path.sep}${target}`;
 }
 
-async function validateLogPaths(plist, plannedDirectories) {
+async function assertSeparatePlistOutput(destination, protectedFiles) {
+  const outputPath = await pathInResolvedDirectory(destination);
+  const output = await lstat(destination, { bigint: true }).catch(ignoreUnavailableMetadata);
+  for (const { filename, description } of protectedFiles) {
+    for (const location of await symlinkLocations(filename, { includeParents: output?.isSymbolicLink() })) {
+      if (await replacesProtectedEntry(outputPath, output, location)) throw new Error(`output must differ from ${description}`);
+    }
+  }
+}
+
+async function assertSeparateTokenDirectory(tokenFile, missingDirectories) {
+  if (!missingDirectories.length || await stat(tokenFile).catch(ignoreUnavailableMetadata)) return;
+  const tokenNames = new Set([...await symlinkLocations(tokenFile)].map(foldFilePath));
+  for (let directory of missingDirectories) {
+    while (!await stat(directory).catch(ignoreUnavailableMetadata)) {
+      if (tokenNames.has(foldFilePath(directory))) throw new Error("directory must differ from AGENT_RELAY_TOKEN_FILE");
+      const parent = path.dirname(directory);
+      if (parent === directory) break;
+      directory = parent;
+    }
+  }
+}
+
+async function replacesProtectedEntry(outputPath, output, location) {
+  if (outputPath === location) return true;
+  const entry = await lstat(location, { bigint: true }).catch(ignoreUnavailableMetadata);
+  if (!output && !entry) return foldFilePath(outputPath) === foldFilePath(location);
+  if (!sameFileIdentity(output, entry)) return false;
+  if (output.nlink === 1n) return true;
+  // Atomic replacement leaves other hard links intact. realpath preserves distinct regular hard-link names.
+  if (output.isSymbolicLink()) return foldFilePath(outputPath) === foldFilePath(location);
+  const [outputName, protectedName] = await Promise.all([realpath(outputPath), realpath(location)]);
+  return outputName === protectedName;
+}
+
+async function assertSeparateLogPath(field, locations, protectedFiles) {
+  for (const { filename, description } of protectedFiles) {
+    if (await fileConflictsWithPaths(filename, [...locations])) throw new Error(`${field}: must differ from ${description}`);
+  }
+}
+
+async function validateLogPaths(plist, plannedDirectories, protectedFiles) {
+  const logs = [];
   const logPaths = plist.replace(/<!--[\s\S]*?-->/g, "")
     .matchAll(/<key\s*>([^<]*)<\/key\s*>\s*<string\s*>([^<]*)<\/string\s*>/g);
   for (const [, key, value] of logPaths) {
     const field = unescapeXml(key).trim();
     if (field !== "StandardOutPath" && field !== "StandardErrorPath") continue;
+    const filename = unescapeXml(value);
+    if (!path.isAbsolute(filename)) continue;
+    const locations = await symlinkLocations(filename);
+    await assertSeparateLogPath(field, locations, protectedFiles);
+    let planned;
     try {
-      const filename = unescapeXml(value);
-      if (path.isAbsolute(filename)) await validateLogPath(filename, plannedDirectories);
+      planned = await validateLogPath(filename, plannedDirectories);
     } catch (error) {
       throw new Error(`${field}: ${error.message}`);
     }
+    if (planned && !locations.has(planned)) await assertSeparateLogPath(field, [planned], protectedFiles);
+    logs.push({ field, filename });
   }
+  return logs;
 }
 
 async function validateLogPath(filename, plannedDirectories) {
@@ -215,7 +285,7 @@ async function validateLogPath(filename, plannedDirectories) {
     if (target) return validateLogPath(linkTarget(parent, target), plannedDirectories);
     const resolved = await validateDirectory(parent, { writable: true, plannedDirectories });
     if (resolved.missing && !willCreateDirectory(resolved.realPath, plannedDirectories)) throw resolved.missing;
-    return;
+    return path.join(resolved.realPath, path.basename(filename));
   }
   if (existing.isDirectory()) throw new Error(`log path is a directory: ${filename}`);
   if (!existing.isFile()) return access(filename, constants.W_OK);
