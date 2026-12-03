@@ -3,6 +3,7 @@ import path from "node:path";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, readFile, stat } from "node:fs/promises";
 import { writePrivateFile } from "../src/files.js";
+import { normalizeRelayBaseUrl } from "../src/http.js";
 import { validateAgentId } from "../src/identifiers.js";
 
 async function main() {
@@ -62,10 +63,7 @@ async function main() {
     if (/[/\\]/.test(values.AGENT_ID)) throw new Error("AGENT_ID must not contain path separators");
   }
   for (const name of ["AGENT_RELAY_URL", "AGENT_RELAY_MONITOR_URL"]) {
-    if (!names.has(name)) continue;
-    let url;
-    try { url = new URL(values[name]); } catch {}
-    if (!url || !["http:", "https:"].includes(url.protocol)) throw new Error(`${name} must be an HTTP or HTTPS URL`);
+    if (names.has(name)) normalizeRelayBaseUrl(values[name], name);
   }
   for (const [name, maximum] of [["AGENT_RELAY_PORT", 65535], ["AGENT_RELAY_TASK_TIMEOUT_MS", Number.MAX_SAFE_INTEGER], ["AGENT_RELAY_BACKUP_RETENTION", Number.MAX_SAFE_INTEGER]]) {
     if (!names.has(name)) continue;

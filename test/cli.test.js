@@ -26,6 +26,42 @@ test("task wait parsing preserves an explicit zero", () => {
   assert.equal(parseWaitMs(400000), 300000);
 });
 
+test("task creation and polling preserve a reverse-proxy path prefix", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const output = t.mock.method(console, "log", () => {});
+  const fetch = t.mock.method(globalThis, "fetch", async (url, { method }) =>
+    Response.json({ job: { id: "job", status: method === "POST" ? "queued" : "completed" } })
+  );
+
+  await main(["task", "--server", "https://relay.example.invalid/team/edge%23relay///", "--target-agent", "worker", "--prompt", "inspect"]);
+
+  assert.deepEqual(fetch.mock.calls.map(({ arguments: [url, { method }] }) => [method, url]), [
+    ["POST", "https://relay.example.invalid/team/edge%23relay/v1/jobs"],
+    ["GET", "https://relay.example.invalid/team/edge%23relay/v1/jobs/job"]
+  ]);
+  assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), { id: "job", status: "completed" });
+});
+
+test("task status rejects relay URL queries and fragments before fetching", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  t.mock.method(console, "log", () => {});
+  const diagnostics = t.mock.method(console, "error", () => {});
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ job: { status: "completed" } }));
+
+  for (const suffix of ["?tenant=team", "#status", "?", "#"]) {
+    await main(["task", "status", "--server", `https://relay.example.invalid/team${suffix}`, "--job-id", "job"]);
+  }
+
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(process.exitCode, 1);
+  assert.equal(diagnostics.mock.callCount(), 4);
+  for (const { arguments: [message] } of diagnostics.mock.calls) {
+    assert.match(message, /must not include a query or fragment/);
+  }
+});
+
 test("the task wait deadline also stops an in-progress status request", async (t) => {
   for (const action of ["wait", "run"]) {
     await t.test(action, async (t) => {

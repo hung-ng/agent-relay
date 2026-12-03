@@ -358,6 +358,42 @@ test("legacy IDs cannot fill the worker or MCP pending limits", (t) => {
   assert.equal(store.db.prepare("SELECT count(*) AS count FROM jobs").get().count, 205);
 });
 
+test("replyable pending work skips unroutable legacy requests before limiting the batch", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const insertMessage = store.db.prepare(`
+    INSERT INTO messages (id, sender, recipient, type, payload, status, created_at)
+    VALUES (?, CAST(? AS TEXT), 'worker', ?, '{"body":"legacy"}', ?, ?)
+  `);
+  const requestTypes = ["message", "request", "task"];
+  const invalidSenders = ["operator-😀", Buffer.from("operator\0old"), Buffer.from([0x80]), "operator "];
+  const legacyIds = [];
+  for (let i = 0; i < 200; i++) {
+    const id = `legacy-${i}`;
+    legacyIds.push(id);
+    insertMessage.run(id, invalidSenders[i % invalidSenders.length], requestTypes[i % requestTypes.length],
+      i % 2 ? "queued" : "delivered", "2000-01-01T00:00:00.000Z");
+  }
+  insertMessage.run("legacy-reply", "operator-😀", "reply", "queued", "2000-01-02T00:00:00.000Z");
+  const message = store.createMessage({ id: "fresh", sender: "opérateur", recipient: "worker", type: "request" });
+  store.createJob({ id: "job", kind: "agent.task", requestedBy: "opérateur", targetAgent: "worker" });
+
+  const defaultPending = store.getPendingWork("worker", 200, { idsOnly: true });
+  assert.deepEqual(new Set(defaultPending.messages.map(({ id }) => id)), new Set(legacyIds));
+  const filtered = store.getPendingWork("worker", 200, { idsOnly: true, replyableOnly: true });
+  assert.equal(filtered.messages.length, 2);
+  assert.deepEqual(filtered, { messages: [{ id: "legacy-reply" }, { id: message.id }], jobs: [{ id: "job" }] });
+  const { messages } = store.getPendingWork("worker", 200, { replyableOnly: true });
+  assert.deepEqual(messages.map(({ id, sender }) => ({ id, sender })), [
+    { id: "legacy-reply", sender: "operator-😀" }, { id: "fresh", sender: "opérateur" }
+  ]);
+  const inbox = store.getMessages("worker", 200);
+  assert.ok(inbox.some(({ id, payload }) => legacyIds.includes(id) && payload.body === "legacy"));
+  assert.equal(store.getPendingMessages("worker", 1)[0].created_at, "2000-01-01T00:00:00.000Z");
+  assert.equal(store.getMessage("legacy-0").status, "delivered");
+  assert.equal(store.getMessage("legacy-1").status, "queued");
+});
+
 test("pending recovery accepts Unicode IDs in UTF-16 databases", async (t) => {
   for (const encoding of ["UTF-16le", "UTF-16be"]) await t.test(encoding, async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-utf16-"));
@@ -374,10 +410,15 @@ test("pending recovery accepts Unicode IDs in UTF-16 databases", async (t) => {
     store.db.prepare("UPDATE messages SET id = ?, created_at = ? WHERE id = 'older'")
       .run("é\0suffix", "2000-01-01T00:00:00.000Z");
     const validId = "é/文件😀�";
-    store.createMessage({ id: validId, sender: "operator", recipient: "worker" });
+    store.createMessage({ id: validId, sender: "opérateur", recipient: "worker" });
 
     const pending = store.getPendingWork("worker", 1, { idsOnly: true });
     assert.deepEqual(pending.messages, [{ id: validId }]);
+
+    store.createMessage({ id: "legacy-sender", sender: "operator", recipient: "worker" });
+    store.db.prepare("UPDATE messages SET sender = ?, created_at = ? WHERE id = 'legacy-sender'")
+      .run("opérateur\0old", "2000-01-01T00:00:00.000Z");
+    assert.deepEqual(store.getPendingWork("worker", 1, { idsOnly: true, replyableOnly: true }).messages, [{ id: validId }]);
 
     store.registerAgent({ id: "worker", hostId: "host" });
     store.createJob({ id: validId, kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });

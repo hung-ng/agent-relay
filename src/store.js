@@ -96,16 +96,24 @@ export class Store {
     }
     const { encoding } = this.db.prepare("PRAGMA encoding").get();
     const decoder = new TextDecoder(encoding, { fatal: true, ignoreBOM: true });
-    this.db.function("relay_addressable_id", { deterministic: true, directOnly: true }, (id, bytes, maxEncodedLength) => {
+    const addressable = (id, bytes, validate, limit) => {
       if (typeof id !== "string") return 0;
       try {
         // SQLite text reads can truncate NUL or replace undecodable bytes.
         if (decoder.decode(bytes) !== id) return 0;
-        validateRecordId(id, "record id", maxEncodedLength);
+        validate(id, limit);
         return 1;
       } catch {
         return 0;
       }
+    };
+    const validateRecord = (id, limit) => validateRecordId(id, "record id", limit);
+    const options = { deterministic: true, directOnly: true };
+    this.db.function("relay_addressable_id", options, (id, bytes, maxEncodedLength) => {
+      return addressable(id, bytes, validateRecord, maxEncodedLength);
+    });
+    this.db.function("relay_addressable_agent_id", options, (id, bytes) => {
+      return addressable(id, bytes, validateAgentId);
     });
   }
 
@@ -274,13 +282,17 @@ export class Store {
     return rows.map((row) => this.#message(row));
   }
 
-  getPendingWork(agentId, limit = 50, { idsOnly = false } = {}) {
+  getPendingWork(agentId, limit = 50, { idsOnly = false, replyableOnly = false } = {}) {
     validateAgentId(agentId);
     const boundedLimit = normalizeLimit(limit);
     const columns = idsOnly ? "id" : "*";
+    const replyableFilter = replyableOnly
+      ? `AND (type NOT IN ('message', 'request', 'task') OR relay_addressable_agent_id(sender, CAST(sender AS BLOB)))`
+      : "";
     const messages = this.db.prepare(`
       SELECT ${columns} FROM messages
       WHERE recipient = ? AND status IN ('queued', 'delivered') AND ${ADDRESSABLE_MESSAGE_ID}
+      ${replyableFilter}
       ORDER BY created_at ASC
       LIMIT ?
     `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#message(row));

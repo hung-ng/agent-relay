@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "./server.js";
 import { Worker } from "./worker.js";
 import { buildTaskPayload, listWorkflows } from "./workflows.js";
-import { requestJson } from "./http.js";
+import { normalizeRelayBaseUrl, requestJson } from "./http.js";
 
 export async function main(argv = process.argv.slice(2)) {
   const [command = "help", ...rawArgs] = argv;
@@ -97,7 +97,8 @@ async function runTask(action, options) {
     process.exitCode = 2;
     return;
   }
-  const server = options.server ?? process.env.AGENT_RELAY_URL;
+  const serverOption = options.server ?? process.env.AGENT_RELAY_URL;
+  const server = serverOption ? normalizeRelayBaseUrl(serverOption, "--server") : serverOption;
   const requestedBy = options.requested_by ?? process.env.AGENT_ID ?? "cli@local";
   const headers = {
     ...(options.token ?? process.env.AGENT_RELAY_TOKEN
@@ -114,7 +115,7 @@ async function runTask(action, options) {
       return;
     }
     if (action === "cancel") {
-      const result = await requestJson(`${server.replace(/\/$/, "")}/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      const result = await requestJson(`${server}/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
         method: "POST",
         headers,
         body: {}
@@ -160,7 +161,7 @@ async function runTask(action, options) {
     max_attempts: options.max_attempts === undefined ? undefined : Number(options.max_attempts),
     payload
   };
-  const created = await requestJson(`${server.replace(/\/$/, "")}/v1/jobs`, { method: "POST", headers, body });
+  const created = await requestJson(`${server}/v1/jobs`, { method: "POST", headers, body });
   const waitMs = parseWaitMs(options.wait_ms);
   const waited = waitMs === 0
     ? { job: created.job, timedOut: false }
@@ -181,7 +182,7 @@ function printTaskResult({ job, timedOut }, jobId) {
 }
 
 async function getJob(server, id, headers, signal) {
-  const result = await requestJson(`${server.replace(/\/$/, "")}/v1/jobs/${encodeURIComponent(id)}`, { headers, signal });
+  const result = await requestJson(`${server}/v1/jobs/${encodeURIComponent(id)}`, { headers, signal });
   return result.job;
 }
 

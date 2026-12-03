@@ -60,6 +60,8 @@ node src/cli.js worker \
 
 Run each worker under `launchd` so it reconnects after a reboot. The worker makes outbound requests to the coordinator, so the coordinator does not need to open an inbound port on every host.
 
+Relay clients accept HTTP and HTTPS base URLs with optional reverse-proxy path prefixes. Keep credentials, query parameters, and fragments out of the base URL.
+
 ## Connect Claude Code and Codex
 
 The coordinator exposes a small MCP endpoint at `/mcp`. Tool result text uses compact JSON so indentation cannot inflate deeply nested results.
@@ -96,6 +98,8 @@ An interactive agent should call `register_agent` when it starts. Workers regist
 When a `message`, `request`, or `task` is sent to a Claude or Codex worker, the worker starts a headless agent turn and sends the output back as a `reply`. Probe-only workers keep messages as durable inbox entries instead.
 
 Workers normally prefix the original ID with `reply:`. For legacy IDs that would exceed the reply limit or lose trailing whitespace, they use a stable `reply-sha256:` ID.
+
+Legacy requests with sender IDs that can no longer receive replies stay in the inbox. Agent workers skip them during replay so newer requests can run.
 
 Workers replay unfinished messages and jobs whenever they connect or reconnect. A message stays replayable until it is acknowledged. A job stays replayable while it is queued or running for that worker, so a disconnect does not lose work that is already in the SQLite store.
 

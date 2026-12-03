@@ -192,6 +192,8 @@ test("CLI validates inputs before mutations and preserves the installed plist on
     ["invalid XML", "server", { AGENT_RELAY_TOKEN: "secret\u0001value" }, /invalid XML character in AGENT_RELAY_TOKEN/],
     ["invalid URL", "worker", { AGENT_RELAY_URL: "ftp://relay.example.invalid" }, /AGENT_RELAY_URL must be an HTTP or HTTPS URL/],
     ["invalid monitor URL", "monitor", { AGENT_RELAY_MONITOR_URL: "invalid" }, /AGENT_RELAY_MONITOR_URL must be an HTTP or HTTPS URL/],
+    ["worker URL query", "worker", { AGENT_RELAY_URL: "https://relay.example.invalid/team?region=local" }, /AGENT_RELAY_URL must not include a query or fragment/],
+    ["monitor URL fragment", "monitor", { AGENT_RELAY_MONITOR_URL: "https://relay.example.invalid/team#status" }, /AGENT_RELAY_MONITOR_URL must not include a query or fragment/],
     ["invalid port", "server", { AGENT_RELAY_PORT: "65536" }, /AGENT_RELAY_PORT must be an integer/],
     ["invalid timeout", "worker", { AGENT_RELAY_TASK_TIMEOUT_MS: "0" }, /AGENT_RELAY_TASK_TIMEOUT_MS must be an integer/],
     ["invalid retention", "backup", { AGENT_RELAY_BACKUP_RETENTION: "1.5" }, /AGENT_RELAY_BACKUP_RETENTION must be an integer/]

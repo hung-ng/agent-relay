@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { requestJson } from "../src/http.js";
+import { normalizeRelayBaseUrl, requestJson } from "../src/http.js";
+
+test("relay base URLs preserve local hosts and escaped path delimiters", () => {
+  assert.equal(normalizeRelayBaseUrl("http://localhost:8787/"), "http://localhost:8787");
+  assert.equal(normalizeRelayBaseUrl("http://[::1]:8787/team%3Fblue%23relay//"), "http://[::1]:8787/team%3Fblue%23relay");
+  assert.throws(() => normalizeRelayBaseUrl("/relay"), /must be an HTTP or HTTPS URL/);
+  assert.throws(() => normalizeRelayBaseUrl("https://user@example.invalid/relay"), /must not include credentials/);
+});
 
 test("requestJson supplies JSON headers and aborts a stalled request", async () => {
   let seen;

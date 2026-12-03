@@ -19,6 +19,17 @@ export function assertRelayCheck(route, body) {
   }
 }
 
+export function normalizeRelayBaseUrl(value, field = "relay base URL") {
+  const invalidUrl = `${field} must be an HTTP or HTTPS URL`;
+  if (typeof value !== "string") throw new Error(invalidUrl);
+  let url;
+  try { url = new URL(value); } catch { throw new Error(invalidUrl); }
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error(invalidUrl);
+  if (/[?#]/.test(url.href)) throw new Error(`${field} must not include a query or fragment`);
+  if (url.username || url.password) throw new Error(`${field} must not include credentials`);
+  return url.href.replace(/\/+$/, "");
+}
+
 export async function requestJson(
   url,
   { method = "GET", headers = {}, body, fetchImpl = fetch, timeoutMs = 30_000, signal } = {}

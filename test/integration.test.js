@@ -363,6 +363,35 @@ test("a worker can reply to legacy IDs that do not fit the usual reply format", 
   assert.deepEqual(errors, []);
 });
 
+test("an agent worker recovers newer requests past an unroutable legacy inbox", { timeout: 10_000 }, async (t) => {
+  const { app, worker, errors } = await startRelay(t);
+  await worker.register();
+  const insert = app.store.db.prepare(`
+    INSERT INTO messages (id, sender, recipient, type, payload, created_at)
+    VALUES (?, 'operator-🙂', 'worker', 'task', '{"body":"legacy task"}', '2000-01-01T00:00:00.000Z')
+  `);
+  for (let index = 0; index < 200; index += 1) insert.run(`legacy-${index}`);
+  const current = app.store.createMessage({ sender: "opérateur", recipient: "worker", payload: { body: "new task" } });
+  const prompts = [];
+  worker.runAgentTask = async ({ prompt }) => {
+    prompts.push(prompt);
+    return { stdout: "done" };
+  };
+
+  await worker.replayPending();
+  await worker.drainPromise;
+
+  assert.equal(app.store.getMessage(current.id).status, "acknowledged");
+  assert.equal(app.store.getMessage("legacy-0").status, "queued");
+  assert.equal(app.store.getMessages("opérateur")[0].payload.body, "done");
+  assert.deepEqual(prompts, ["new task"]);
+  assert.deepEqual(errors, []);
+
+  await assert.rejects(worker.handleMessage({ id: "legacy-0" }), /message reply address/);
+  assert.equal(app.store.getMessage("legacy-0").status, "delivered");
+  assert.deepEqual(prompts, ["new task"]);
+});
+
 test("heartbeat recovers cached replies after ambiguous acknowledgements", { timeout: 10_000 }, async (t) => {
   for (const committed of [false, true]) {
     await t.test(committed ? "response lost after commit" : "request lost before commit", async (t) => {

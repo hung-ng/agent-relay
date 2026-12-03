@@ -263,14 +263,57 @@ test("failed job status reads still replay cached replies and pending work", asy
   worker.handleJob = async ({ id }) => { replayed.push(id); };
 
   const reconciliation = worker.reconcileWork();
+  const cacheCleanup = worker.reconcileCachedJobOutcomes();
   assert.equal(worker.reconcileWork(), reconciliation);
-  await assert.rejects(reconciliation, /job status unavailable/);
+  assert.equal(worker.reconcileCachedJobOutcomes(), cacheCleanup);
+  await Promise.all([
+    assert.rejects(reconciliation, /job status unavailable/),
+    assert.rejects(cacheCleanup, /job status unavailable/)
+  ]);
   await worker.drainPromise;
 
   assert.deepEqual(replayed, ["cached-message", "missed-job"]);
   assert.deepEqual(checkedJobs, ["/v1/jobs/running", "/v1/jobs/cached-job"]);
   assert.equal(controller.signal.aborted, false);
   assert.equal(worker.jobOutcomes.get("cached-job"), outcome);
+});
+
+test("stalled cached outcome reads leave successive recovery passes free to replay work", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: Date.UTC(2026, 9, 23) });
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { log() {}, error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  const requests = mockTransport(t, app, (route) => route === "/v1/jobs/stalled" ? Infinity : 0);
+  const executions = [];
+  worker.runAgentTask = async ({ prompt }) => { executions.push(prompt); return { stdout: prompt }; };
+  await worker.start();
+  await nextTurn();
+  worker.jobOutcomes.set("stalled", { claimToken: "first", attempts: 1 });
+  worker.jobOutcomes.set("next-cached", { claimToken: "second", attempts: 1 });
+
+  const message = app.store.createMessage({ sender: "operator", recipient: "worker", payload: { body: "done" } });
+  app.store.acknowledgeMessage(message.id);
+  worker.messageReplies.set(message.id, { id: `reply:${message.id}` });
+  const addMissedJob = (id) => app.store.createJob({
+    id, kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: id }
+  });
+
+  addMissedJob("first");
+  await advanceTime(t, 15_000);
+  assert.equal(app.store.getJob("first").status, "completed");
+  assert.equal(worker.messageReplies.has(message.id), false);
+
+  addMissedJob("second");
+  await advanceTime(t, 15_000);
+  assert.equal(app.store.getJob("second").status, "completed");
+  assert.deepEqual(executions, ["first", "second"]);
+  assert.equal(requests.filter(({ path }) => path.endsWith("/heartbeat")).length, 2);
+  assert.equal(requests.filter(({ path }) => path === "/v1/pending").length, 3);
+  assert.equal(requests.filter(({ path }) => path === "/v1/jobs/stalled").length, 1);
+  assert.equal(requests.filter(({ path }) => path === "/v1/jobs/next-cached").length, 0);
 });
 
 test("scheduled heartbeat POSTs time out before the next interval when responses are slow", async (t) => {

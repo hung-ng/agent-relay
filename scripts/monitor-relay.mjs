@@ -2,7 +2,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
-import { assertRelayCheck, requestJson } from "../src/http.js";
+import { assertRelayCheck, normalizeRelayBaseUrl, requestJson } from "../src/http.js";
 import { writePrivateFile } from "../src/files.js";
 
 export async function checkRelay({
@@ -13,7 +13,7 @@ export async function checkRelay({
   fetchImpl = fetch,
   timeoutMs = 10_000
 } = {}) {
-  const url = baseUrl.replace(/\/$/, "");
+  const url = normalizeRelayBaseUrl(baseUrl, "AGENT_RELAY_MONITOR_URL");
   const headers = token ? { authorization: `Bearer ${token}` } : {};
   const controller = new AbortController();
   let health, readiness, agents;

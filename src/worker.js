@@ -2,9 +2,9 @@ import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { runProbe } from "./probes.js";
-import { requestJson } from "./http.js";
+import { normalizeRelayBaseUrl, requestJson } from "./http.js";
 import { normalizeCapabilities } from "./routing.js";
-import { replyIdForMessage } from "./identifiers.js";
+import { replyIdForMessage, validateAgentId } from "./identifiers.js";
 
 const MAX_PROCESS_OUTPUT = 128_000;
 const MAX_ENCODED_OUTPUT = 256_000;
@@ -16,7 +16,7 @@ const PROCESS_DRAIN_TIMEOUT_MS = 1_000;
 
 export class Worker {
   constructor({ serverUrl, agentId, hostId, kind = "probe", capabilities = ["network.probe"], token = "", command = null, cwd = process.cwd(), allowWrite = false, taskTimeoutMs = 600_000, logger = console }) {
-    this.serverUrl = serverUrl.replace(/\/$/, "");
+    this.serverUrl = normalizeRelayBaseUrl(serverUrl);
     this.agentId = agentId;
     this.hostId = hostId;
     this.kind = kind;
@@ -44,6 +44,9 @@ export class Worker {
     this.heartbeatTimer = setInterval(() => {
       this.sendHeartbeat().catch((error) => { if (!this.stopped) this.logger.error(error); });
       this.reconcileWork().catch((error) => { if (!this.stopped) this.logger.error(error); });
+      if (!this.outcomeReconciliationPromise) {
+        this.reconcileCachedJobOutcomes().catch((error) => { if (!this.stopped) this.logger.error(error); });
+      }
     }, 15000);
     this.connectionPromise = this.connectEvents();
   }
@@ -53,7 +56,10 @@ export class Worker {
     clearInterval(this.heartbeatTimer);
     this.abortController.abort();
     this.pendingWork.clear();
-    await Promise.allSettled([this.connectionPromise, this.heartbeatPromise, this.reconciliationPromise, this.replayPromise, this.drainPromise]);
+    await Promise.allSettled([
+      this.connectionPromise, this.heartbeatPromise, this.reconciliationPromise,
+      this.outcomeReconciliationPromise, this.replayPromise, this.drainPromise
+    ]);
   }
 
   async register({ timeoutMs } = {}) {
@@ -71,7 +77,8 @@ export class Worker {
 
   async heartbeat() {
     await this.sendHeartbeat();
-    await this.reconcileWork();
+    const passes = await Promise.allSettled([this.reconcileWork(), this.reconcileCachedJobOutcomes()]);
+    throwRecoveryErrors(passes.flatMap((pass) => pass.status === "rejected" ? [pass.reason] : []));
   }
 
   sendHeartbeat() {
@@ -97,6 +104,14 @@ export class Worker {
     return this.reconciliationPromise;
   }
 
+  reconcileCachedJobOutcomes() {
+    if (this.stopped) return Promise.resolve();
+    if (!this.outcomeReconciliationPromise) {
+      this.outcomeReconciliationPromise = this.checkCachedJobOutcomes().finally(() => { this.outcomeReconciliationPromise = null; });
+    }
+    return this.outcomeReconciliationPromise;
+  }
+
   async reconcile() {
     const errors = [];
     for (const [id, active] of this.jobControllers) {
@@ -110,6 +125,17 @@ export class Worker {
         else errors.push(error);
       }
     }
+    for (const id of this.messageReplies.keys()) this.enqueueWork("message", { id });
+    try {
+      await this.replayPending();
+    } catch (error) {
+      errors.push(error);
+    }
+    throwRecoveryErrors(errors);
+  }
+
+  async checkCachedJobOutcomes() {
+    const errors = [];
     for (const [id, outcome] of this.jobOutcomes) {
       try {
         const { job } = await this.request(`/v1/jobs/${encodeURIComponent(id)}`);
@@ -121,14 +147,7 @@ export class Worker {
         else errors.push(error);
       }
     }
-    for (const id of this.messageReplies.keys()) this.enqueueWork("message", { id });
-    try {
-      await this.replayPending();
-    } catch (error) {
-      errors.push(error);
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, errors.map((error) => error.message).join("\n"));
+    throwRecoveryErrors(errors);
   }
 
   async connectEvents() {
@@ -213,9 +232,14 @@ export class Worker {
   }
 
   async readPending() {
-    const pending = await this.request(`/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=200&ids_only=1`);
+    const replyableOnly = this.repliesToMessages ? "&replyable_only=1" : "";
+    const pending = await this.request(`/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=200&ids_only=1${replyableOnly}`);
     for (const message of pending.messages ?? []) this.enqueueWork("message", message);
     for (const job of pending.jobs ?? []) this.enqueueWork("job", job);
+  }
+
+  get repliesToMessages() {
+    return this.kind === "claude" || this.kind === "codex";
   }
 
   handleEvent({ event, data }) {
@@ -283,7 +307,8 @@ export class Worker {
       }
       const body = message.payload?.body ?? JSON.stringify(message.payload);
       this.logger.log(`[${this.agentId}] message from ${message.sender}: ${body}`);
-      if ((this.kind === "claude" || this.kind === "codex") && ["message", "request", "task"].includes(message.type)) {
+      if (this.repliesToMessages && ["message", "request", "task"].includes(message.type)) {
+        validateAgentId(message.sender, "message reply address");
         let reply = this.messageReplies.get(id);
         if (!reply) {
           let payload;
@@ -417,6 +442,11 @@ export class Worker {
       "x-agent-id": this.agentId
     };
   }
+}
+
+function throwRecoveryErrors(errors) {
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, errors.map((error) => error.message).join("\n"));
 }
 
 export function agentTaskArgs(command, payload = {}) {

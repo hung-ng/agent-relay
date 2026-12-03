@@ -123,6 +123,25 @@ test("routing text preserves Unicode, normalization, and same-ID replay", async 
   assert.deepEqual(app.store.createMessage({ id: "message", sender: "operator", recipient: "worker", type: "request\0invalid" }), message);
 });
 
+test("pending replay filters unroutable legacy requests only when requested", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  t.after(() => app.close());
+  app.store.createMessage({ id: "legacy", sender: "operator", recipient: "worker", type: "request" });
+  app.store.db.prepare("UPDATE messages SET sender = ?, created_at = ? WHERE id = 'legacy'")
+    .run("operator-😀", "2000-01-01T00:00:00.000Z");
+  app.store.createMessage({ id: "fresh", sender: "opérateur", recipient: "worker", type: "task" });
+  const route = "/v1/pending?agent_id=worker&limit=1&ids_only=1";
+  const headers = { "x-agent-id": "worker" };
+  for (const query of ["", "&replyable_only=0", "&replyable_only=1"]) {
+    const { response, value } = await jsonRequest(app, "GET", route + query, undefined, headers);
+    assert.equal(response.status, 200);
+    assert.deepEqual(value.messages, [{ id: query === "&replyable_only=1" ? "fresh" : "legacy" }]);
+  }
+  const { response, value } = await jsonRequest(app, "GET", "/v1/messages?agent_id=worker");
+  assert.equal(response.status, 200);
+  assert.equal(value.messages.find(({ id }) => id === "legacy").status, "queued");
+});
+
 test("coordinator accepts both rotation credentials and rejects the previous one after revocation", async (t) => {
   const overlapping = createServer({ dbPath: ":memory:", token: "new-token", previousToken: "old-token" });
   const revoked = createServer({ dbPath: ":memory:", token: "new-token", previousToken: "" });
