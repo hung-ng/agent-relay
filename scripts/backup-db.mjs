@@ -78,20 +78,25 @@ function runBackupChild(cwd, request) {
   });
 }
 
-async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, stagingDirectory, directory, directoryIdentity, timestamp, keep }) {
+async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, stagingDirectory, directory, directoryIdentity, timestamp, keep }, signal) {
+  let mutex;
+  const checkLock = async () => {
+    if (mutex && !await mutex.isCurrent()) throw new Error("backup lock was replaced during backup");
+  };
   const checkDestination = async () => {
     if (!process.connected) throw new Error("backup caller disconnected");
     await checkBackupDirectory(".", directoryIdentity);
     await checkBackupDirectory(requestedDir, directoryIdentity);
+    await checkLock();
+    signal.throwIfAborted();
   };
   let source;
-  let release;
   let ownedPartial;
   try {
     await readSourceIdentity(dbPath, sourceIdentity);
     await checkDestination();
     await checkBackupDirectory(directory, directoryIdentity);
-    release = acquireMutex(directory);
+    mutex = acquireMutex(directory);
     await checkBackupDirectory(directory, directoryIdentity);
     await checkDestination();
     const currentSource = await checkSourceForBackup(dbPath, sourceIdentity);
@@ -114,6 +119,7 @@ async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, staging
     let integrity;
     try {
       ownedPartial = { path: partialPath, identity: await partial.stat({ bigint: true }) };
+      signal.throwIfAborted();
       source.exec(`VACUUM INTO '${escapeSqlString(stagedSnapshot)}'`);
       source.close();
       source = null;
@@ -121,15 +127,16 @@ async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, staging
       await checkDestination();
       integrity = verifyIntegrity(stagedSnapshot, sourceHasSchema);
       if (integrity !== "ok") throw new Error(`backup integrity check failed: ${integrity}`);
-      await partial.writeFile(createReadStream(stagedSnapshot));
+      await partial.writeFile(createReadStream(stagedSnapshot, { signal }), { signal });
+      signal.throwIfAborted();
       await partial.chmod(0o600);
       await partial.sync();
     } finally { await partial.close(); }
     await rm(stagingDirectory, { recursive: true, force: true });
     // A writer could change journal mode after the source was opened.
     await checkSourceForBackup(dbPath, sourceIdentity);
-    await checkDestination();
     if (!await matchesRegularFile(partialPath, ownedPartial.identity)) throw new Error("backup partial was replaced during backup");
+    await checkDestination();
     try {
       // Publish the verified file only if the final name is still free.
       await link(partialPath, backupPath);
@@ -139,17 +146,18 @@ async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, staging
     }
     const snapshotIdentity = ownedPartial.identity;
     const checkPublished = async () => {
-      await checkDestination();
       const published = await statIfExists(lstat, backupPath);
       if (!published?.isFile() || !sameFile(published, snapshotIdentity)) {
         throw new Error("published snapshot was replaced during backup");
       }
+      await checkDestination();
     };
     await checkPublished();
     if (process.platform === "darwin" || process.platform === "linux") await syncPath(".", "r");
     // Keep the partial linked until retention finishes so the verified inode cannot be reused.
-    const removed = await pruneBackups(keep, backupPath, dbPath, sourceIdentity, checkPublished);
+    const removed = await pruneBackups(keep, backupPath, dbPath, sourceIdentity, checkPublished, checkDestination);
     if (!await matchesRegularFile(partialPath, ownedPartial.identity)) throw new Error("backup partial was replaced during backup");
+    await checkPublished();
     await unlink(partialPath);
     ownedPartial = null;
     await checkPublished();
@@ -160,10 +168,10 @@ async function backupInDirectory({ dbPath, sourceIdentity, requestedDir, staging
     } finally {
       try {
         if (ownedPartial) {
-          await unlinkMatchingFile(ownedPartial.path, ownedPartial.identity).catch(() => {});
+          await unlinkMatchingFile(ownedPartial.path, ownedPartial.identity, checkLock).catch(() => {});
         }
         if (stagingDirectory) await rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
-      } finally { release?.(); }
+      } finally { mutex?.release(); }
     }
   }
 }
@@ -208,8 +216,9 @@ async function matchesRegularFile(filename, identity) {
   return entry?.isFile() && sameFile(entry, identity);
 }
 
-async function unlinkMatchingFile(filename, identity) {
+async function unlinkMatchingFile(filename, identity, check) {
   if (!await matchesRegularFile(filename, identity)) return false;
+  await check();
   try {
     await unlink(filename);
     return true;
@@ -219,7 +228,7 @@ async function unlinkMatchingFile(filename, identity) {
   }
 }
 
-async function restrictSnapshotPermissions(filename, identity, dbPath, sourceIdentity) {
+async function restrictSnapshotPermissions(filename, identity, dbPath, sourceIdentity, checkPublished) {
   const flags = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
   let snapshot;
   try {
@@ -235,6 +244,7 @@ async function restrictSnapshotPermissions(filename, identity, dbPath, sourceIde
     const actual = await snapshot.stat({ bigint: true });
     if (!actual.isFile() || !sameFile(actual, identity)) return false;
     await readSourceIdentity(dbPath, sourceIdentity);
+    await checkPublished();
     if ((actual.mode & 0o7777n) !== 0o600n) await snapshot.chmod(0o600);
   } finally {
     await snapshot.close();
@@ -300,7 +310,7 @@ async function rejectHardLinkedWal(filename, identity) {
 }
 
 function acquireMutex(directory) {
-  preparePrivateLockFile(LOCK_FILENAME, "backup lock");
+  const identity = preparePrivateLockFile(LOCK_FILENAME, "backup lock");
   const lock = pathToFileURL(path.join(directory, LOCK_FILENAME));
   // If the directory moves just as SQLite opens the lock, SQLite must not create a lock elsewhere.
   lock.searchParams.set("mode", "rw");
@@ -312,9 +322,18 @@ function acquireMutex(directory) {
     if (error.errcode === 5 || error.errcode === 6) throw new Error("a database backup is already running");
     throw error;
   }
-  return () => {
-    try { database.exec("ROLLBACK"); }
-    finally { database.close(); }
+  let lost = false;
+  return {
+    async isCurrent() {
+      if (lost) return false;
+      const current = await statIfExists(lstat, LOCK_FILENAME);
+      lost = !current?.isFile() || current.nlink !== 1n || !sameFile(current, identity);
+      return !lost;
+    },
+    release() {
+      try { database.exec("ROLLBACK"); }
+      finally { database.close(); }
+    }
   };
 }
 
@@ -337,8 +356,7 @@ async function cleanPartialBackups(dbPath, sourceIdentity, checkDestination) {
       if (partial && sameFile(partial, sourceIdentity)) continue;
     }
     await readSourceIdentity(dbPath, sourceIdentity);
-    await checkDestination();
-    await unlinkMatchingFile(filename, candidate);
+    await unlinkMatchingFile(filename, candidate, checkDestination);
   }
 }
 
@@ -360,7 +378,7 @@ function verifyIntegrity(filename, sourceHasSchema) {
   }
 }
 
-async function pruneBackups(retention, currentBackup, dbPath, sourceIdentity, checkPublished) {
+async function pruneBackups(retention, currentBackup, dbPath, sourceIdentity, checkPublished, checkDestination) {
   await readSourceIdentity(dbPath, sourceIdentity);
   const snapshots = [];
   for (const entry of await readdir(".", { withFileTypes: true })) {
@@ -373,15 +391,14 @@ async function pruneBackups(retention, currentBackup, dbPath, sourceIdentity, ch
   const keepers = snapshots.slice(0, keepPrevious);
   const removed = [];
   for (const { name, identity } of keepers) {
-    await checkPublished();
-    if (!await restrictSnapshotPermissions(name, identity, dbPath, sourceIdentity)) return removed;
+    if (!await restrictSnapshotPermissions(name, identity, dbPath, sourceIdentity, checkPublished)) return removed;
   }
   for (const { name, identity } of snapshots.slice(keepPrevious)) {
     await readSourceIdentity(dbPath, sourceIdentity);
     await checkPublished();
     const present = await Promise.all(keepers.map((keeper) => matchesRegularFile(keeper.name, keeper.identity)));
     if (!present.every(Boolean)) break;
-    if (await unlinkMatchingFile(name, identity)) removed.push(name);
+    if (await unlinkMatchingFile(name, identity, checkDestination)) removed.push(name);
   }
   return removed;
 }
@@ -393,12 +410,17 @@ function escapeSqlString(value) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain && process.argv[2] === "--backup-child" && process.send) {
   process.once("message", async (request) => {
+    const caller = new AbortController();
+    const disconnect = () => caller.abort(new Error("backup caller disconnected"));
+    process.once("disconnect", disconnect);
     let response;
     try {
-      response = { result: await backupInDirectory(request) };
+      response = { result: await backupInDirectory(request, caller.signal) };
     } catch (error) {
       const { message, code, errno, errcode } = error ?? {};
       response = { error: { message: message ?? String(error), code, errno, errcode } };
+    } finally {
+      process.off("disconnect", disconnect);
     }
     if (process.connected) process.send(response, () => { if (process.connected) process.disconnect(); });
   });

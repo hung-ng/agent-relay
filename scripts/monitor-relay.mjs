@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open, readFile, realpath, rename, stat } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { jsonExceedsDepth } from "../src/body.js";
 import { assertRelayCheck, normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "../src/http.js";
-import { preparePrivateLockFile, sqliteFilename, writePrivateFile } from "../src/files.js";
+import { preparePrivateLockFile, writePrivateFile } from "../src/files.js";
 
 const STATE_LOCK_TIMEOUT_MS = 5_000;
 const STATE_LOCK_RETRY_MS = 20;
@@ -147,8 +147,7 @@ async function withStateTransaction(stateFile, operation, expected) {
     if (configuredDirectory !== directory) await assertStateIdentity(stat, configuredDirectory, directoryIdentity, "directory");
   };
   await checkDirectory();
-  if (!expected) preparePrivateLockFile(filename, "monitor state lock");
-  const lockIdentity = expected?.lock ?? await lstat(filename, { bigint: true });
+  const lockIdentity = expected?.lock ?? preparePrivateLockFile(filename, "monitor state lock");
   const location = { directory: directoryIdentity, lock: lockIdentity };
   const checkLocation = async () => {
     await checkDirectory();
@@ -159,11 +158,20 @@ async function withStateTransaction(stateFile, operation, expected) {
     await chmod(filename, 0o600);
     await checkLocation();
   }
-  const database = new DatabaseSync(sqliteFilename(filename));
+  const lockUrl = pathToFileURL(filename);
+  lockUrl.searchParams.set("mode", "rw");
+  let database;
+  try {
+    database = new DatabaseSync(lockUrl.href);
+  } catch (error) {
+    await checkLocation();
+    throw error;
+  }
   try {
     database.exec("PRAGMA busy_timeout = 0");
     const deadline = performance.now() + STATE_LOCK_TIMEOUT_MS;
     for (;;) {
+      await checkLocation();
       try {
         database.exec("BEGIN EXCLUSIVE");
         break;

@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { access, chmod, link, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, link, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "../src/server.js";
 import { Store } from "../src/store.js";
 import { DatabaseSync } from "node:sqlite";
-import { spawn, spawnSync } from "node:child_process";
+import { fork, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -1128,6 +1128,62 @@ DatabaseSync.prototype.exec = function (sql) {
   assert.deepEqual((await readdir(backupDir)).filter((name) => /\.db(?:\.partial)?$/.test(name)), [path.basename(recovered.path)]);
 });
 
+test("a backup caller disconnect interrupts copying and releases the lock", { timeout: 5000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-copy-disconnected-"));
+  let child;
+  let exited;
+  t.after(async () => {
+    if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    try { await exited; }
+    finally { await rm(root, { recursive: true, force: true }); }
+  });
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  const stagingDirectory = path.join(root, "staging");
+  new Store(dbPath).close();
+  const previous = await backupDatabase({ dbPath, backupDir, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+  const previousContents = await readFile(previous.path);
+  await mkdir(stagingDirectory);
+  const directory = await realpath(backupDir);
+  const { dev: directoryDev, ino: directoryIno } = await stat(directory, { bigint: true });
+  const { dev, ino } = await stat(dbPath, { bigint: true });
+  const backupScript = fileURLToPath(new URL("../scripts/backup-db.mjs", import.meta.url));
+  child = fork(backupScript, ["--backup-child"], {
+    cwd: directory, execArgv: [], serialization: "advanced", stdio: ["ignore", "pipe", "inherit", "ipc"],
+    env: backupPreloadEnv(`
+      const { default: fsSync } = await import('node:fs');
+      const { Readable, addAbortSignal } = await import('node:stream');
+      fsSync.createReadStream = (_filename, options) => {
+        const stream = new Readable({ read() {} });
+        const openRead = setInterval(() => {}, 1000);
+        stream.once('close', () => clearInterval(openRead));
+        if (options?.signal) addAbortSignal(options.signal, stream);
+        writeSync(1, 'copy started');
+        return stream;
+      };
+    `)
+  });
+  exited = once(child, "exit");
+  const copying = once(child.stdout, "data", { signal: AbortSignal.timeout(2000) });
+  const clock = new Date("2026-10-21T12:00:00.000Z");
+  child.send({
+    dbPath, sourceIdentity: { dev, ino }, requestedDir: backupDir, stagingDirectory, directory,
+    directoryIdentity: { dev: directoryDev, ino: directoryIno }, timestamp: clock.getTime(), keep: 1
+  });
+  assert.equal((await copying)[0].toString(), "copy started");
+  child.disconnect();
+  const deadline = new AbortController();
+  try {
+    const result = await Promise.race([exited, delay(1500, null, { signal: deadline.signal })]);
+    assert.deepEqual(result, [0, null], "backup child should exit after the caller disconnects");
+  } finally { deadline.abort(); }
+
+  await assert.rejects(access(stagingDirectory), { code: "ENOENT" });
+  assert.deepEqual(await readFile(previous.path), previousContents);
+  assert.deepEqual((await readdir(backupDir)).filter((name) => !name.startsWith(".")), [path.basename(previous.path)]);
+  assert.equal((await backupDatabase({ dbPath, backupDir, clock: () => clock })).integrity, "ok");
+});
+
 test("backup recovery keeps a snapshot published before its partial was removed", { timeout: 5000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-linked-partial-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1168,6 +1224,91 @@ test("backup locks exclude concurrent processes and release after a crash", { ti
   kill();
   await exited;
   assert.equal((await backupDatabase({ dbPath, backupDir })).integrity, "ok");
+});
+
+test("a backup stops publishing or pruning if its lock is replaced", async (t) => {
+  const hooks = [
+    ["after acquiring the lock", `
+      const exec = DatabaseSync.prototype.exec;
+      DatabaseSync.prototype.exec = function (sql) {
+        const result = exec.call(this, sql);
+        if (sql.includes("BEGIN EXCLUSIVE")) replaceLock();
+        return result;
+      };
+    `],
+    ["after copying the snapshot", `
+      const open = fs.open;
+      fs.open = async (filename, ...args) => {
+        const handle = await open(filename, ...args);
+        if (filename === "agent-relay-20261021T120000000Z.db.partial") {
+          const sync = handle.sync.bind(handle);
+          handle.sync = async () => { await sync(); replaceLock(); };
+        }
+        return handle;
+      };
+    `],
+    ["while checking the file to publish", `
+      const lstat = fs.lstat;
+      fs.lstat = async (filename, ...args) => {
+        const result = await lstat(filename, ...args);
+        if (filename === "agent-relay-20261021T120000000Z.db.partial") replaceLock();
+        return result;
+      };
+    `],
+    ["after publishing the snapshot", `
+      const link = fs.link;
+      fs.link = async (source, destination) => {
+        await link(source, destination);
+        if (destination === "agent-relay-20261021T120000000Z.db") replaceLock();
+      };
+    `],
+    ["while checking a snapshot to prune", `
+      const lstat = fs.lstat;
+      let checks = 0;
+      fs.lstat = async (filename, ...args) => {
+        const result = await lstat(filename, ...args);
+        if (filename === "agent-relay-20261020T120000000Z.db" && ++checks === 2) replaceLock();
+        return result;
+      };
+    `]
+  ];
+  for (const [phase, hook] of hooks) await t.test(phase, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-lock-replaced-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const dbPath = path.join(root, "relay.db");
+    const backupDir = path.join(root, "backups");
+    const lockPath = path.join(backupDir, ".backup-lock.sqlite");
+    const movedLock = path.join(root, "original-lock.sqlite");
+    new Store(dbPath).close();
+    const previous = await backupDatabase({ dbPath, backupDir, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+    const previousContents = await readFile(previous.path);
+    const original = await stat(lockPath, { bigint: true });
+    const clock = () => new Date("2026-10-21T12:00:00.000Z");
+
+    await assert.rejects(backupWithPreload({ dbPath, backupDir, clock, retention: 1 }, `
+      let replaced = false;
+      function replaceLock() {
+        if (replaced) return;
+        renameSync(${JSON.stringify(lockPath)}, ${JSON.stringify(movedLock)});
+        writeFileSync(${JSON.stringify(lockPath)}, "", { flag: "wx", mode: 0o600 });
+        replaced = true;
+      }
+      ${hook}
+    `), /backup lock was replaced/);
+
+    assert.deepEqual(await readFile(previous.path), previousContents);
+    assert.equal((await stat(movedLock, { bigint: true })).ino, original.ino);
+    assert.notEqual((await stat(lockPath, { bigint: true })).ino, original.ino);
+    const remaining = (await readdir(backupDir)).filter((name) => !name.startsWith(".")).sort();
+    const expected = [path.basename(previous.path)];
+    if (phase === "after publishing the snapshot" || phase === "while checking a snapshot to prune") {
+      expected.push("agent-relay-20261021T120000000Z.db");
+    }
+    if (phase !== "after acquiring the lock") expected.push("agent-relay-20261021T120000000Z.db.partial");
+    assert.deepEqual(remaining, expected);
+    assert.equal((await backupDatabase({ dbPath, backupDir, clock })).integrity, "ok");
+    assert.equal((await readdir(backupDir)).some((name) => name.endsWith(".partial")), false);
+  });
 });
 
 test("monitor can authenticate with the rendered token environment", async () => {
@@ -1477,6 +1618,80 @@ test("monitor restores private permissions on the reserved state lock", { skip: 
 
   assert.equal((await stat(lockFile)).mode & 0o777, 0o600);
   assert.equal(JSON.parse(await readFile(stateFile, "utf8")).status, "ok");
+});
+
+test("monitor keeps the prepared lock identity through SQLite open", { skip: process.platform === "win32" }, async (t) => {
+  for (const change of ["replacement during setup", "removal before open"]) await t.test(change, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-lock-open-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const stateFile = path.join(root, "monitor state #check.json");
+    const lockFile = path.join(root, ".monitor state #check.json.lock.sqlite");
+    const movedLock = path.join(root, "original.sqlite");
+    const logFile = path.join(root, "monitor.log");
+    const script = new URL("../scripts/monitor-relay.mjs", import.meta.url).href;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import files from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { basename } from 'node:path';
+import { runMonitor } from ${JSON.stringify(script)};
+const lockFile = ${JSON.stringify(lockFile)};
+const moveLock = () => fs.renameSync(lockFile, ${JSON.stringify(movedLock)});
+if (${change === "replacement during setup"}) {
+  const inspect = fs.fstatSync;
+  let replaced = false;
+  fs.fstatSync = (descriptor, options) => {
+    const result = inspect(descriptor, options);
+    if (!replaced && fs.existsSync(lockFile) && result.ino === fs.statSync(lockFile, options).ino) {
+      moveLock();
+      fs.writeFileSync(lockFile, '', { flag: 'wx', mode: 0o600 });
+      replaced = true;
+    }
+    return result;
+  };
+} else {
+  const inspect = files.lstat;
+  const chmod = files.chmod;
+  let exposed = false;
+  let secured = false;
+  const isLock = (filename) => basename(filename) === basename(lockFile);
+  files.lstat = async (filename, options) => {
+    if (isLock(filename) && !exposed) {
+      await chmod(lockFile, 0o644);
+      exposed = true;
+    }
+    const result = await inspect(filename, options);
+    if (isLock(filename) && secured) {
+      secured = false;
+      moveLock();
+    }
+    return result;
+  };
+  files.chmod = async (filename, mode) => {
+    await chmod(filename, mode);
+    if (isLock(filename) && mode === 0o600) secured = true;
+  };
+}
+syncBuiltinESMExports();
+await assert.rejects(runMonitor({
+  baseUrl: 'http://relay', token: 'unused', expectedAgentId: 'probe@test',
+  stateFile: ${JSON.stringify(stateFile)}, logFile: ${JSON.stringify(logFile)},
+  fetchImpl: async (url) => new URL(url).pathname === '/v1/agents'
+    ? Response.json({ agents: [{ id: 'probe@test', status: 'online', capabilities: ['network.probe'] }] })
+    : Response.json({ ok: true, service: 'agent-relay' })
+}), /monitor state lock was replaced/);
+`], { encoding: "utf8", timeout: 3000 });
+
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(await readFile(movedLock, "utf8"), "");
+    await assert.rejects(access(stateFile), { code: "ENOENT" });
+    if (change === "removal before open") await assert.rejects(access(lockFile), { code: "ENOENT" });
+    else assert.equal(await readFile(lockFile, "utf8"), "");
+    await runMonitor(healthyMonitorOptions(logFile, stateFile));
+    assert.equal(JSON.parse(await readFile(stateFile, "utf8")).check_sequence, 1);
+  });
 });
 
 test("monitors using relative and absolute file: state directories share a sequence", { skip: process.platform === "win32" }, async (t) => {
