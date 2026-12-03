@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
-import { sendJson } from "./http.js";
+import { sendJson, stringifyRelayJson } from "./http.js";
 
 const SERVER_INFO = {
   name: "agent-relay",
@@ -273,7 +273,7 @@ async function callTool(name, args, { store, publish, signal }) {
       throw new Error(`unknown tool: ${name}`);
   }
   return {
-    content: [{ type: "text", text: JSON.stringify(value) }],
+    content: [{ type: "text", text: stringifyRelayJson(value) }],
     ...(value !== null && typeof value === "object" && !Array.isArray(value) ? { structuredContent: value } : {})
   };
 }

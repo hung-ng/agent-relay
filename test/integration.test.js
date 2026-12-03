@@ -426,7 +426,7 @@ test("heartbeat recovers cached replies after ambiguous acknowledgements", { tim
       assert.equal(executions, 1);
       assert.equal(app.store.getMessage(message.id).status, "acknowledged");
       assert.deepEqual(app.store.getMessages("operator").map((reply) => reply.payload), [{
-        body: "answer 1", result: { stdout: "answer 1" }
+        body: "answer 1", result: { stdout: "answer 1" }, in_reply_to: message.id
       }]);
     });
   }

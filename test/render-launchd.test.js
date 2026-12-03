@@ -111,6 +111,13 @@ test("the rendered worker defaults capabilities for its configured kind", async 
   }
 });
 
+test("an empty launchd capability setting uses the worker default", async (t) => {
+  const context = await fixture(t);
+  succeeded(render(context, "worker", { AGENT_KIND: "codex", AGENT_CAPABILITIES: "" }));
+  const parsed = parseWorkerArguments(await readFile(context.output, "utf8"));
+  assert.equal(parsed.capabilities, "agent.task");
+});
+
 test("CLI prepares the monitor's data log directory when launchd logs use another directory", async (t) => {
   const context = await fixture(t);
   const data = path.join(context.temporary, "private", "state & data");

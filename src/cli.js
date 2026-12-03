@@ -4,11 +4,12 @@ import process from "node:process";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { jsonExceedsDepth } from "./body.js";
 import { defaultWorkerCapabilities } from "./routing.js";
 import { createServer } from "./server.js";
 import { Worker } from "./worker.js";
 import { buildTaskPayload, listWorkflows } from "./workflows.js";
-import { normalizeRelayBaseUrl, requestJson } from "./http.js";
+import { normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "./http.js";
 
 const RETRYABLE_POLL_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const RETRYABLE_POLL_TRANSPORT_ERRORS = new Set([
@@ -146,7 +147,7 @@ async function runTask(action, options) {
         headers,
         body: {}
       });
-      console.log(JSON.stringify(result.job, null, 2));
+      printJob(result.job);
       return;
     }
     const result = action === "status"
@@ -203,8 +204,12 @@ function printTaskResult({ job, timedOut }, jobId) {
       return;
     }
   }
-  console.log(JSON.stringify(job, null, 2));
+  printJob(job);
   if (["failed", "cancelled"].includes(job.status)) process.exitCode = 1;
+}
+
+function printJob(job) {
+  console.log(stringifyRelayJson(job, jsonExceedsDepth(job) ? undefined : 2));
 }
 
 async function getJob(server, id, headers, signal) {

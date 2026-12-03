@@ -287,6 +287,44 @@ test("probe metadata does not affect worker selection, replay, or claims", async
   }
 });
 
+test("a worker can claim and complete a replayed job with a deeply nested legacy payload", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  t.after(() => app.close());
+  t.mock.method(console, "error", () => {});
+  app.store.registerAgent({ id: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"] });
+  app.store.createJob({ id: "legacy", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", requiredCapability: "agent.task" });
+  const depth = 6400;
+  const leaf = { text: '\\"雪\n', values: [null, false, 42] };
+  const context = "[".repeat(depth) + JSON.stringify(leaf) + "]".repeat(depth);
+  app.store.db.prepare("UPDATE jobs SET payload = ? WHERE id = ?")
+    .run(`{"prompt":"inspect","context":${context},"workflow":"review"}`, "legacy");
+  const headers = { "x-agent-id": "worker" };
+
+  const pending = await jsonRequest(app, "GET", "/v1/pending?agent_id=worker&ids_only=1&supported_jobs_only=1", undefined, headers);
+  assert.equal(pending.response.status, 200);
+  assert.deepEqual(pending.value.jobs, [{ id: "legacy" }]);
+
+  const claim = await jsonRequest(app, "POST", "/v1/jobs/legacy/claim", { agent_id: "worker", claim_token_version: 1 }, headers);
+  assert.equal(claim.response.status, 200);
+  assert.equal(claim.value.job.status, "running");
+  const payload = claim.value.job.payload;
+  assert.equal(payload.prompt, "inspect");
+  assert.equal(payload.workflow, "review");
+  let storedLeaf = payload.context;
+  for (let level = 0; level < depth; level += 1) {
+    assert.ok(Array.isArray(storedLeaf) && storedLeaf.length === 1);
+    storedLeaf = storedLeaf[0];
+  }
+  assert.deepEqual(storedLeaf, leaf);
+
+  const complete = await jsonRequest(app, "POST", "/v1/jobs/legacy/complete", {
+    result: { ok: true }, claim_token: claim.value.job.claim_token
+  }, headers);
+  assert.equal(complete.response.status, 200);
+  assert.equal(complete.value.job.status, "completed");
+  assert.deepEqual(complete.value.job.result, { ok: true });
+});
+
 test("workflow claims check the current agent kind and preserve earlier results", async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "" });
   t.after(() => app.close());
@@ -593,4 +631,37 @@ test("SSE tolerates ordinary backpressure and disconnects only an excessive queu
   await jsonRequest(app, "POST", "/v1/messages", { sender: "operator", recipient: "worker", payload: { body: "more" } });
   assert.equal(response.destroyed, true);
   assert.equal(chunks.length, 2);
+});
+
+test("full SSE events keep deeply nested legacy job data", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  t.after(() => app.close());
+  app.store.registerAgent({ id: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"] });
+  app.store.createJob({ id: "legacy-event", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  const claim = app.store.claimJob("legacy-event", "worker");
+  const depth = 6_400;
+  const context = `${"[".repeat(depth)}"client context"${"]".repeat(depth)}`;
+  app.store.db.prepare("UPDATE jobs SET payload = ? WHERE id = ?").run(`{"prompt":"inspect","context":${context}}`, claim.id);
+
+  const request = Object.assign(new EventEmitter(), requestFor("GET", "/v1/events?agent_id=worker", undefined, { "x-agent-id": "worker" }));
+  const chunks = [];
+  const response = Object.assign(new EventEmitter(), {
+    writeHead() {},
+    write(chunk) { chunks.push(chunk); return true; },
+    end() { this.emit("close"); }
+  });
+  app.server.emit("request", request, response);
+
+  const terminal = await jsonRequest(app, "POST", `/v1/jobs/${claim.id}/complete`, {
+    result: { ok: true }, claim_token: claim.claim_token
+  }, { "x-agent-id": "worker" });
+
+  assert.equal(chunks.length, 2);
+  assert.match(chunks[1], /^event: job\.completed\n/);
+  assert.equal(terminal.response.status, 200);
+  const event = JSON.parse(chunks[1].split("\n")[1].slice("data: ".length));
+  assert.equal(event.id, claim.id);
+  let nested = event.payload.context;
+  for (let level = 0; level < depth; level += 1) nested = nested[0];
+  assert.equal(nested, "client context");
 });

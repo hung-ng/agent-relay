@@ -6,7 +6,7 @@ import { Store } from "./store.js";
 import { createMcpHandler } from "./mcp.js";
 import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
-import { sendJson } from "./http.js";
+import { sendJson, stringifyRelayJson } from "./http.js";
 import { requiredAgentKindForJob } from "./routing.js";
 
 const MAX_EVENT_QUEUE_BYTES = 2_097_152;
@@ -283,7 +283,7 @@ export function createServer({
 }
 
 function eventFrame(event, data) {
-  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  return `event: ${event}\ndata: ${stringifyRelayJson(data)}\n\n`;
 }
 
 function compactEventData(event, data) {

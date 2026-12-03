@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
+import { isDeepStrictEqual } from "node:util";
 import { runProbe } from "./probes.js";
-import { normalizeRelayBaseUrl, requestJson } from "./http.js";
+import { normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "./http.js";
 import { messageTypeExpectsReply, normalizeCapabilities } from "./routing.js";
 import { replyIdForMessage, validateAgentId } from "./identifiers.js";
 
@@ -335,7 +336,7 @@ export class Worker {
           || typeof message.sender !== "string" || !message.sender.trim() || !Object.hasOwn(message, "payload")) {
         throw new Error("delivery returned an incomplete message");
       }
-      const body = message.payload?.body ?? JSON.stringify(message.payload);
+      const body = message.payload?.body ?? stringifyRelayJson(message.payload);
       this.logger.log(`[${this.agentId}] message from ${message.sender}: ${body}`);
       if (this.repliesToMessages && messageTypeExpectsReply(message.type)) {
         validateAgentId(message.sender, "message reply address");
@@ -350,7 +351,7 @@ export class Worker {
           }
           reply = {
             id: replyIdForMessage(id), sender: this.agentId, recipient: message.sender, type: "reply",
-            conversation_id: message.conversation_id ?? null, payload
+            conversation_id: message.conversation_id ?? null, payload: { ...payload, in_reply_to: id }
           };
           this.messageReplies.set(id, reply);
         }
@@ -371,7 +372,7 @@ export class Worker {
       } catch (error) {
         if (![400, 413, 422].includes(error.status)) throw error;
         const failure = `worker could not deliver its reply: HTTP ${error.status}`;
-        reply = { ...reply, payload: { body: failure, error: failure } };
+        reply = { ...reply, payload: { body: failure, error: failure, in_reply_to: id } };
         this.messageReplies.set(id, reply);
         receipt = await this.request("/v1/messages", { method: "POST", body: reply });
       }
@@ -382,7 +383,13 @@ export class Worker {
         throw new Error("relay did not confirm the stored reply");
       }
       if (stored.sender === reply.sender && stored.recipient === reply.recipient
-          && stored.type === reply.type && stored.conversation_id === reply.conversation_id) return;
+          && stored.type === reply.type && stored.conversation_id === reply.conversation_id) {
+        if (stored.payload?.in_reply_to === id) return;
+        if (stored.payload?.in_reply_to === undefined) {
+          const { in_reply_to, ...legacyPayload } = reply.payload;
+          if (isDeepStrictEqual(stored.payload, legacyPayload)) return;
+        }
+      }
 
       const alternateId = replyIdForMessage(id, { alternate: true });
       if (reply.id === alternateId) throw new Error("both reply IDs belong to other messages");

@@ -5,9 +5,66 @@ export function sendJson(response, status, payload, extraHeaders = {}) {
     response.end();
     return;
   }
-  const body = JSON.stringify(payload);
+  const body = stringifyRelayJson(payload);
   response.writeHead(status, { "content-type": "application/json; charset=utf-8", ...extraHeaders });
   response.end(body);
+}
+
+export function stringifyRelayJson(value, space) {
+  try {
+    return JSON.stringify(value, null, space);
+  } catch (error) {
+    if (!(error instanceof RangeError) || error.message !== "Maximum call stack size exceeded") throw error;
+    return stringifyDeepJson(value, error);
+  }
+}
+
+function stringifyDeepJson(value, overflow) {
+  const chunks = [];
+  const stack = [];
+  const ancestors = new Set();
+  // Older databases can contain plain JSON deeper than the current V8 serializer can handle.
+  do {
+    if (value !== null && typeof value === "object") {
+      const array = Array.isArray(value);
+      const prototype = Object.getPrototypeOf(value);
+      const plain = array ? prototype === Array.prototype : prototype === Object.prototype || prototype === null;
+      const toJSON = Object.getOwnPropertyDescriptor(value, "toJSON");
+      if (!plain || toJSON?.get || typeof toJSON?.value === "function") throw overflow;
+      if (ancestors.has(value)) throw new TypeError("Converting circular structure to JSON");
+      ancestors.add(value);
+      chunks.push(array ? "[" : "{");
+      stack.push({ value, keys: array ? null : Object.keys(value), index: 0, wroteEntry: false });
+    } else {
+      chunks.push(JSON.stringify(value));
+    }
+
+    while (stack.length > 0) {
+      const frame = stack.at(-1);
+      const array = frame.keys === null;
+      const length = array ? frame.value.length : frame.keys.length;
+      if (frame.index === length) {
+        chunks.push(array ? "]" : "}");
+        ancestors.delete(frame.value);
+        stack.pop();
+        continue;
+      }
+      const key = array ? frame.index : frame.keys[frame.index];
+      frame.index += 1;
+      const entry = Object.getOwnPropertyDescriptor(frame.value, key);
+      if (entry && !Object.hasOwn(entry, "value")) throw overflow;
+      value = entry?.value;
+      if (value === undefined || typeof value === "function" || typeof value === "symbol") {
+        if (!array) continue;
+        value = null;
+      }
+      if (frame.wroteEntry) chunks.push(",");
+      if (!array) chunks.push(JSON.stringify(key), ":");
+      frame.wroteEntry = true;
+      break;
+    }
+  } while (stack.length > 0);
+  return chunks.join("");
 }
 
 export function assertRelayCheck(route, body) {

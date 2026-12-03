@@ -140,6 +140,31 @@ test("MCP array and null tool results remain valid text-only results", async (t)
   }
 });
 
+test("MCP preserves the text and structured forms of a deeply nested legacy job", async (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.createJob({ id: "legacy", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  const depth = 6_400;
+  const context = `${"[".repeat(depth)}"client context"${"]".repeat(depth)}`;
+  store.db.prepare("UPDATE jobs SET payload = ? WHERE id = ?").run(`{"prompt":"inspect","context":${context}}`, "legacy");
+  const handler = createMcpHandler({ store, publish() {} });
+  const response = responseFor();
+
+  await handler(requestFor({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_job", arguments: { job_id: "legacy" } }
+  }), response);
+
+  assert.equal(response.status, 200);
+  const { result } = JSON.parse(response.body);
+  assert.equal(result.isError, undefined, result.content[0].text);
+  for (const job of [result.structuredContent, JSON.parse(result.content[0].text)]) {
+    assert.equal(job.id, "legacy");
+    let nested = job.payload.context;
+    for (let level = 0; level < depth; level += 1) nested = nested[0];
+    assert.equal(nested, "client context");
+  }
+});
+
 test("MCP returns a message that arrives during the last polling interval", async (t) => {
   const store = new Store(":memory:");
   t.after(() => store.close());

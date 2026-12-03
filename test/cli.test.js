@@ -223,6 +223,28 @@ test("task options without values fail before contacting the relay", async (t) =
   });
 });
 
+test("task status prints deeply nested legacy job JSON", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const output = t.mock.method(console, "log", () => {});
+  const diagnostics = t.mock.method(console, "error", () => {});
+  const depth = 6_400;
+  const nested = `${"[".repeat(depth)}"client context"${"]".repeat(depth)}`;
+  t.mock.method(globalThis, "fetch", async () => new Response(`{"job":{"id":"legacy","status":"completed","payload":{"context":${nested}}}}`));
+
+  await main(["task", "status", "--server", "http://relay", "--job-id", "legacy"]);
+
+  assert.equal(diagnostics.mock.callCount(), 0);
+  assert.equal(output.mock.callCount(), 1);
+  const text = output.mock.calls[0].arguments[0];
+  assert.doesNotMatch(text, /\n/);
+  const job = JSON.parse(text);
+  assert.equal(job.id, "legacy");
+  let context = job.payload.context;
+  for (let level = 0; level < depth; level += 1) context = context[0];
+  assert.equal(context, "client context");
+});
+
 test("task options preserve explicit strings and dash-leading values", async (t) => {
   const previousExitCode = process.exitCode;
   t.after(() => { process.exitCode = previousExitCode; });

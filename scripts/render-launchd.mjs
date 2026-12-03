@@ -40,7 +40,7 @@ async function main() {
     AGENT_ID: process.env.AGENT_ID,
     HOST_ID: process.env.HOST_ID,
     AGENT_KIND: agentKind,
-    AGENT_CAPABILITIES: process.env.AGENT_CAPABILITIES ?? defaultWorkerCapabilities(agentKind).join(",")
+    AGENT_CAPABILITIES: process.env.AGENT_CAPABILITIES || defaultWorkerCapabilities(agentKind).join(",")
   };
 
   const template = await readFile(templatePath, "utf8");

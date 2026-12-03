@@ -470,6 +470,62 @@ test("a worker recovers from a reply ID collision and a lost reply receipt", asy
   assert.equal(worker.messageReplies.size, 0);
 });
 
+test("a worker checks which request owns an existing reply on the same route", async (t) => {
+  const cases = [
+    { name: "unrelated reply", payload: { body: "old result" }, reuse: false },
+    { name: "reply to a different request", payload: { body: "result", in_reply_to: "another-request" }, reuse: false },
+    { name: "linked reply from a prior run", payload: { body: "old result", in_reply_to: "request" }, reuse: true },
+    { name: "matching legacy reply", payload: { body: "result", result: { stdout: "result" } }, reuse: true }
+  ];
+  for (const { name, payload, reuse } of cases) await t.test(name, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", logger: { log() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    mockTransport(t, app);
+    worker.runAgentTask = async () => ({ stdout: "result" });
+    const existing = app.store.createMessage({ id: "reply:request", sender: "worker", recipient: "operator", type: "reply", payload });
+    const request = app.store.createMessage({ id: "request", sender: "operator", recipient: "worker", type: "request", payload: { body: "work" } });
+
+    await worker.handleMessage(request);
+
+    assert.equal(app.store.getMessage(request.id).status, "acknowledged");
+    const replies = app.store.getMessages("operator");
+    assert.equal(replies.length, reuse ? 1 : 2);
+    assert.deepEqual(app.store.getMessage(existing.id), existing);
+    if (!reuse) {
+      const alternate = replies.find((reply) => reply.id !== existing.id);
+      assert.match(alternate.id, /^reply-sha256:[a-f0-9]{64}$/);
+      assert.equal(alternate.payload.in_reply_to, request.id);
+      assert.equal(alternate.payload.body, "result");
+    }
+  });
+});
+
+test("a worker can use deeply nested legacy message JSON as the prompt", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", logger: { log() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const message = app.store.createMessage({ sender: "operator", recipient: "worker", type: "request" });
+  const depth = 6_400;
+  const context = `${"[".repeat(depth)}"client context"${"]".repeat(depth)}`;
+  app.store.db.prepare("UPDATE messages SET payload = ? WHERE id = ?").run(`{"context":${context}}`, message.id);
+  let prompt;
+  worker.runAgentTask = async (input) => { prompt = input.prompt; return { stdout: "result" }; };
+
+  await worker.handleMessage(message);
+
+  assert.equal(app.store.getMessage(message.id).status, "acknowledged");
+  assert.equal(app.store.getMessages("operator")[0].payload.body, "result");
+  let nested = JSON.parse(prompt).context;
+  for (let level = 0; level < depth; level += 1) nested = nested[0];
+  assert.equal(nested, "client context");
+});
+
 test("worker replay skips jobs for capabilities it no longer advertises", async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "" });
   const worker = new Worker({

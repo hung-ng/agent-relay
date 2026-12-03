@@ -14,7 +14,7 @@ npm start -- --host 127.0.0.1 --port 8787
 
 Set `AGENT_RELAY_TOKEN` before allowing network access. Keep remote workers behind Tailscale or another private HTTPS network. The relay assumes trusted workers under one operator.
 
-JSON request bodies are limited to 1 MiB and 128 nested objects or arrays, including the root object. They require valid UTF-8. The HTTP and MCP endpoints reject malformed encoding or excessive nesting with HTTP 400 before storing messages or jobs. Braces and brackets inside strings do not count toward the nesting limit.
+JSON request bodies are limited to 1 MiB and 128 nested objects or arrays, including the root object. They require valid UTF-8. The HTTP and MCP endpoints reject malformed encoding or excessive nesting with HTTP 400 before storing messages or jobs. Braces and brackets inside strings do not count toward the nesting limit. Older records with deeper JSON remain readable. The CLI prints those jobs as compact JSON.
 
 Message and job IDs are trimmed at creation and limited to 4096 characters after `encodeURIComponent`. Reply message IDs allow 4104 characters to fit the generated `reply:` prefix. IDs cannot be `.` or `..`, contain NUL, or contain unpaired Unicode surrogates. Agent identities and sender, recipient, and requester references must also roundtrip the `X-Agent-Id` header without changes, so they require Latin-1 characters, no ASCII control characters, and no leading or trailing spaces. Hosts and conversation IDs cannot contain NUL or unpaired surrogates. Message bodies and job payload text retain their Unicode support.
 
@@ -97,7 +97,7 @@ An interactive agent should call `register_agent` when it starts. Workers regist
 
 When a `message`, `request`, or `task` is sent to a Claude or Codex worker, the worker starts a headless agent turn and sends the output back as a `reply`. Probe-only workers keep messages as durable inbox entries instead.
 
-Workers normally prefix the original ID with `reply:`. For legacy IDs that would exceed the reply limit or lose trailing whitespace, they use a stable `reply-sha256:` ID. If that reply ID belongs to a message with different routing or type, the worker retries with a second stable ID. The request stays pending until the relay confirms the reply.
+Workers normally prefix the original ID with `reply:`. For legacy IDs that would exceed the reply limit or lose trailing whitespace, they use a stable `reply-sha256:` ID. Replies include the request ID in `payload.in_reply_to`. If the first reply ID belongs to a different message, the worker tries a second stable ID. It also accepts an older reply with matching routing and content. The request stays pending until the relay confirms the reply.
 
 Legacy requests with sender IDs that can no longer receive replies stay in the inbox. Agent workers skip them during replay so newer requests can run.
 

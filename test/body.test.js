@@ -34,18 +34,22 @@ test("JSON bodies reject invalid UTF-8 instead of changing their contents", asyn
   }
 });
 
-test("HTTP replies with an error if a legacy record cannot be serialized", async (t) => {
+test("HTTP replies with an error if a stored record cannot be serialized", async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
   t.after(() => app.close());
   const logged = t.mock.method(console, "error", () => {});
-  app.store.createJob({ id: "legacy", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
-  app.store.db.prepare("UPDATE jobs SET payload = ? WHERE id = ?").run(nestedObjects(20_000), "legacy");
+  const cyclic = {};
+  cyclic.payload = JSON.parse(nestedObjects(20_000));
+  let tail = cyclic.payload;
+  while (tail.n !== null) tail = tail.n;
+  tail.n = cyclic;
+  t.mock.method(app.store, "getJob", () => cyclic);
 
   const reply = await httpRequest(app, "GET", "/v1/jobs/legacy");
   assert.equal(reply.status, 500);
   assert.deepEqual(reply.body, { error: "internal server error" });
   assert.equal((await httpRequest(app, "GET", "/readyz")).body.ok, true);
-  assert.ok(logged.mock.calls[0].arguments[0] instanceof RangeError);
+  assert.ok(logged.mock.calls[0].arguments[0] instanceof TypeError);
 });
 
 test("readiness fails if required store tables or columns are missing", async (t) => {

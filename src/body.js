@@ -32,19 +32,25 @@ export async function readJsonBody(request, { maxBytes = MAX_JSON_BYTES } = {}) 
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw bodyError("request body must be a JSON object", 400);
   }
+  if (jsonExceedsDepth(value)) {
+    throw bodyError(`request body exceeds ${MAX_JSON_DEPTH} levels of nesting`, 400);
+  }
+  return value;
+}
+
+export function jsonExceedsDepth(value) {
+  if (value === null || typeof value !== "object") return false;
   const pending = [{ value, depth: 1 }];
   while (pending.length) {
     const { value: current, depth } = pending.pop();
     for (const child of Object.values(current)) {
       if (child !== null && typeof child === "object") {
-        if (depth === MAX_JSON_DEPTH) {
-          throw bodyError(`request body exceeds ${MAX_JSON_DEPTH} levels of nesting`, 400);
-        }
+        if (depth === MAX_JSON_DEPTH) return true;
         pending.push({ value: child, depth: depth + 1 });
       }
     }
   }
-  return value;
+  return false;
 }
 
 function bodyError(message, status, options) {
