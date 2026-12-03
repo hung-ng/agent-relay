@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -288,17 +288,77 @@ test("the event reader handles cancellation while a job is still running", async
   assert.deepEqual(requests, ["/v1/jobs/slow/claim"]);
 });
 
-test("the event reader accepts split UTF-8, CRLF, and multiline data", async () => {
+test("the event reader accepts split UTF-8 and multiline data across SSE line endings", async (t) => {
+  for (const [ending, separator] of [["LF", "\n"], ["CRLF", "\r\n"], ["CR", "\r"]]) await t.test(ending, async () => {
+    const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+    const received = [];
+    worker.handleEvent = (event) => received.push(event);
+    const bytes = new TextEncoder().encode([
+      "event: message.created", 'data: {"id":"message","recipient":"worker",', 'data: "payload":{"body":"€"}}', "", ""
+    ].join(separator));
+    const stream = new ReadableStream({ start(controller) {
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    } });
+    await worker.consumeEvents(stream);
+    assert.deepEqual(received, [{ event: "message.created", data: { id: "message", recipient: "worker", payload: { body: "€" } } }]);
+  });
+});
+
+test("the event reader renews its deadline for a complete comment and a complete event", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
   const received = [];
   worker.handleEvent = (event) => received.push(event);
-  const bytes = new TextEncoder().encode('event: message.created\r\ndata: {"id":"message","recipient":"worker",\r\ndata: "payload":{"body":"€"}}\r\n\r\n');
-  const stream = new ReadableStream({ start(controller) {
-    for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
-    controller.close();
-  } });
-  await worker.consumeEvents(stream);
-  assert.deepEqual(received, [{ event: "message.created", data: { id: "message", recipient: "worker", payload: { body: "€" } } }]);
+  let source;
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(controller) { source = controller; },
+    cancel() { cancelled = true; }
+  });
+  const outcome = worker.consumeEvents(stream).catch((error) => error);
+  t.after(async () => { await worker.stop(); await outcome; });
+  const encode = new TextEncoder();
+  source.enqueue(encode.encode(": keep-"));
+  await nextTurn();
+  t.mock.timers.tick(40_000);
+  source.enqueue(encode.encode("alive\r"));
+  await nextTurn();
+  t.mock.timers.tick(40_000);
+  assert.equal(cancelled, false);
+
+  source.enqueue(encode.encode('\nevent: ready\ndata: {"agent_id":"worker"}\n\n'));
+  await nextTurn();
+  assert.deepEqual(received, [{ event: "ready", data: { agent_id: "worker" } }]);
+  t.mock.timers.tick(44_999);
+  await nextTurn();
+  assert.equal(cancelled, false);
+  t.mock.timers.tick(1);
+  await nextTurn();
+  assert.equal(cancelled, true);
+  assert.match((await outcome).message, /event stream stopped sending/);
+  assert.equal(stream.locked, false);
+});
+
+test("empty frames and unknown fields do not renew the event stream deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+  let source;
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(controller) { source = controller; },
+    cancel() { cancelled = true; }
+  });
+  const outcome = worker.consumeEvents(stream).catch((error) => error);
+  t.after(async () => { await worker.stop(); await outcome; });
+  t.mock.timers.tick(30_000);
+  source.enqueue(new TextEncoder().encode("\n\nunknown: value\n\n"));
+  await nextTurn();
+  t.mock.timers.tick(15_000);
+  await nextTurn();
+  assert.equal(cancelled, true);
+  assert.match((await outcome).message, /event stream stopped sending/);
+  assert.equal(stream.locked, false);
 });
 
 test("the event reader rejects an unbounded partial event", async () => {
@@ -311,6 +371,34 @@ test("the event reader rejects an unbounded partial event", async () => {
   await assert.rejects(worker.consumeEvents(stream), /buffer limit/);
   assert.equal(cancelled, true);
   assert.equal(stream.locked, false);
+});
+
+test("the event buffer limit counts CRLF consistently across chunks", async (t) => {
+  const limit = 2_097_152;
+  const data = "data: {}";
+  for (const [name, split, excess] of [
+    ["whole at limit", false, 0], ["split at limit", true, 0],
+    ["whole above limit", false, 1], ["split above limit", true, 1]
+  ]) await t.test(name, async () => {
+    const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+    const received = [];
+    worker.handleEvent = (event) => received.push(event);
+    const padding = "x".repeat(limit - data.length - "\r\n".length + excess);
+    const end = `\n${data}\r\n\r\n`;
+    const chunks = split ? [`${padding}\r`, end] : [`${padding}\r${end}`];
+    const encode = new TextEncoder();
+    const stream = new ReadableStream({ start(controller) {
+      for (const chunk of chunks) controller.enqueue(encode.encode(chunk));
+      controller.close();
+    } });
+    if (excess) {
+      await assert.rejects(worker.consumeEvents(stream), /buffer limit/);
+      assert.deepEqual(received, []);
+    } else {
+      await worker.consumeEvents(stream);
+      assert.deepEqual(received, [{ event: "message", data: {} }]);
+    }
+  });
 });
 
 test("workers execute the claimed payload and attach its token to results", async () => {

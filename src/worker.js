@@ -357,32 +357,74 @@ export class Worker {
   async consumeEvents(body) {
     const reader = body.getReader();
     const decoder = new TextDecoder();
-    let buffer = "";
+    const lineEnds = /\r\n|[\r\n]/g;
+    const data = [];
+    let pendingLine = "";
+    let skipLeadingLf = false;
+    let countLeadingLf = false;
+    let event = "message";
+    let frameLength = 0;
     let idleTimer;
-    const onAbort = () => { reader.cancel().catch(() => {}); };
-    this.abortController.signal.addEventListener("abort", onAbort, { once: true });
+    let idle = false;
+    const cancelReader = () => { reader.cancel().catch(() => {}); };
+    const renewIdleDeadline = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        idle = true;
+        cancelReader();
+      }, EVENT_IDLE_TIMEOUT_MS);
+    };
+    this.abortController.signal.addEventListener("abort", cancelReader, { once: true });
     try {
+      renewIdleDeadline();
       while (!this.stopped) {
-        let idle = false;
-        idleTimer = setTimeout(() => { idle = true; reader.cancel().catch(() => {}); }, EVENT_IDLE_TIMEOUT_MS);
         const { value, done } = await reader.read();
-        clearTimeout(idleTimer);
-        if (idle) throw new Error("event stream stopped sending keep-alives");
+        if (idle) throw new Error("event stream stopped sending events or keep-alives");
         if (done) return;
-        buffer += decoder.decode(value, { stream: true });
-        let boundary;
-        while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
-          const raw = buffer.slice(0, boundary.index);
-          buffer = buffer.slice(boundary.index + boundary[0].length);
-          if (raw.length > MAX_EVENT_BUFFER) throw new Error("event exceeds the worker buffer limit");
-          const event = parseEvent(raw);
-          if (event) this.handleEvent(event);
+        const chunk = decoder.decode(value, { stream: true });
+        if (!chunk) continue;
+        lineEnds.lastIndex = pendingLine.length;
+        if (skipLeadingLf && chunk.startsWith("\n")) {
+          if (countLeadingLf) frameLength += 1;
+          pendingLine += chunk.slice(1);
+        } else {
+          pendingLine += chunk;
         }
-        if (buffer.length > MAX_EVENT_BUFFER) throw new Error("event exceeds the worker buffer limit");
+        // A terminal CR ends the line even if the LF arrives in the next chunk.
+        skipLeadingLf = chunk.endsWith("\r");
+        countLeadingLf = false;
+        let start = 0;
+        for (const end of pendingLine.matchAll(lineEnds)) {
+          const line = pendingLine.slice(start, end.index);
+          start = end.index + end[0].length;
+          if (!line) {
+            if (data.length) {
+              this.handleEvent({ event, data: JSON.parse(data.join("\n")) });
+              renewIdleDeadline();
+            }
+            event = "message";
+            data.length = 0;
+            frameLength = 0;
+            continue;
+          }
+          if (frameLength + line.length > MAX_EVENT_BUFFER) throw new Error("event exceeds the worker buffer limit");
+          if (line.startsWith(":")) {
+            renewIdleDeadline();
+            continue;
+          }
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+          frameLength += line.length + end[0].length;
+          if (skipLeadingLf && start === pendingLine.length) countLeadingLf = true;
+        }
+        pendingLine = pendingLine.slice(start);
+        if (pendingLine && frameLength + pendingLine.length > MAX_EVENT_BUFFER) {
+          throw new Error("event exceeds the worker buffer limit");
+        }
       }
     } finally {
       clearTimeout(idleTimer);
-      this.abortController.signal.removeEventListener("abort", onAbort);
+      this.abortController.signal.removeEventListener("abort", cancelReader);
       await reader.cancel().catch(() => {});
       reader.releaseLock();
     }
@@ -828,7 +870,7 @@ function isMissingJob(error) {
 }
 
 function isOutputLimitError(error) {
-  if (error?.retryAfterMs !== undefined || error?.code === "ETIMEDOUT") return false;
+  if (error?.retryAfterMs !== undefined || error?.code === "ETIMEDOUT" || error?.code === "ERESPONSEBODY") return false;
   return error?.status === 413 || (error?.status === 400 && /^request body exceeds \d+ levels of nesting$/.test(error.message));
 }
 
@@ -847,17 +889,6 @@ export function agentTaskArgs(command, payload = {}) {
     "--config", 'approval_policy="never"',
     "-"
   ];
-}
-
-function parseEvent(raw) {
-  let event = "message";
-  const data = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (line.startsWith("event:")) event = line.slice(6).trim();
-    if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-  }
-  if (data.length === 0) return null;
-  return { event, data: JSON.parse(data.join("\n")) };
 }
 
 function normalizeTaskTimeout(value) {

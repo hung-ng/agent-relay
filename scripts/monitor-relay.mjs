@@ -11,6 +11,7 @@ import {
   fileConflictsWithPaths, fileIdentityMatches, ignoreUnavailableMetadata, pathInResolvedDirectory,
   preparePrivateLockFile, sameFileIdentity, symlinkLocations, writePrivateFile
 } from "../src/files.js";
+import { monitorStateFiles, monitorStateLockPath } from "../src/monitor-files.js";
 
 const STATE_LOCK_TIMEOUT_MS = 5_000;
 const STATE_LOCK_RETRY_MS = 20;
@@ -154,7 +155,7 @@ async function withStateTransaction(stateFile, tokenFile, operation, expected) {
   else await mkdir(configuredDirectory, { recursive: true, mode: 0o700 });
   const directory = await realpath(configuredDirectory);
   const statePath = path.join(directory, path.basename(stateFile));
-  const filename = stateLockPath(statePath);
+  const filename = monitorStateLockPath(statePath);
   const stateFiles = monitorStateFiles(statePath);
   const directoryIdentity = expected?.directory ?? await stat(directory, { bigint: true });
   const checkDirectory = async () => {
@@ -218,17 +219,6 @@ async function assertStateIdentity(readStat, filename, expected, kind) {
     throw new Error(`monitor state ${kind} was replaced`);
   }
   return current;
-}
-
-function stateLockPath(stateFile) {
-  const directory = path.dirname(stateFile);
-  const separator = directory.endsWith(path.sep) ? "" : path.sep;
-  return `${directory}${separator}.${path.basename(stateFile)}.lock.sqlite`;
-}
-
-function monitorStateFiles(stateFile) {
-  const lockFile = stateLockPath(stateFile);
-  return [stateFile, lockFile, `${lockFile}-journal`, `${lockFile}-wal`, `${lockFile}-shm`];
 }
 
 function outputCollision() {

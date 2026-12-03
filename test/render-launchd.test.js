@@ -400,6 +400,149 @@ test("CLI rechecks the token path immediately before installing a monitor plist"
   assert.deepEqual(await readdir(directory), ["rendered.plist"]);
 });
 
+test("CLI refuses to put its rendered plist at a launchd log path", async (t) => {
+  for (const alias of ["stdout", "stderr", "dangling stdout link", "case-only missing output"]) await t.test(alias, async (t) => {
+    const context = await fixture(t);
+    const template = path.join(templateDirectory, "server.plist.template");
+    const logDir = path.join(context.temporary, "logs");
+    const filename = alias === "stderr" ? "server.error.log" : "server.log";
+    const log = path.join(logDir, filename);
+    const output = alias === "dangling stdout link" ? context.output
+      : alias === "case-only missing output" ? path.join(logDir, filename.toUpperCase()) : log;
+    await mkdir(logDir);
+    if (alias === "dangling stdout link") await symlink(output, log);
+    const filesBefore = await readdir(logDir);
+
+    const result = render(context, "server", { AGENT_RELAY_LOG_DIR: logDir }, [template, output]);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, new RegExp(`output must differ from ${alias === "stderr" ? "StandardErrorPath" : "StandardOutPath"}`));
+    assert.deepEqual(await readdir(logDir), filesBefore);
+    await assert.rejects(stat(output), { code: "ENOENT" });
+    await assert.rejects(stat(path.join(context.root, "data")), { code: "ENOENT" });
+  });
+});
+
+test("CLI allows launchd logs on a separate entry after plist installation", async (t) => {
+  for (const alias of ["old hard link", "output symlink to log"]) await t.test(alias, async (t) => {
+    const context = await fixture(t);
+    const logDir = path.join(context.temporary, "logs");
+    const log = path.join(logDir, "server.log");
+    await mkdir(logDir);
+    await mkdir(path.dirname(context.output));
+    await writeFile(log, "previous log\n");
+    await (alias === "old hard link" ? link : symlink)(log, context.output);
+
+    succeeded(render(context, "server", { AGENT_RELAY_LOG_DIR: logDir }));
+    assert.equal(await readFile(log, "utf8"), "previous log\n");
+    assert.notEqual((await stat(log)).ino, (await stat(context.output)).ino);
+    lintPlist(t, context.output);
+  });
+});
+
+test("CLI keeps launchd logs separate from monitor state, SQLite files, and JSON logs", async (t) => {
+  for (const [target, field, alias] of [
+    ["monitor-state.json", "StandardOutPath", "case-only absent target"],
+    ["logs/monitor.log", "StandardErrorPath", "hard link"],
+    ...["", "-journal", "-wal", "-shm"].map((suffix) => [`.monitor-state.json.lock.sqlite${suffix}`, "StandardOutPath", "dangling log link"])
+  ]) await t.test(target, async (t) => {
+    const context = await fixture(t, "project & test");
+    const data = path.join(context.root, "data");
+    const logDir = path.join(context.temporary, "logs");
+    const log = path.join(logDir, `monitor.${field === "StandardOutPath" ? "stdout" : "stderr"}.log`);
+    const targetFile = path.join(data, target);
+    await mkdir(logDir);
+    if (alias === "hard link") {
+      await mkdir(path.dirname(targetFile), { recursive: true });
+      await writeFile(targetFile, '{"status":"ok"}\n');
+      await link(targetFile, log);
+    } else {
+      const destination = alias === "case-only absent target" ? targetFile.replace(/monitor-state\.json$/, "MONITOR-STATE.JSON") : targetFile;
+      await symlink(path.relative(logDir, destination), log);
+    }
+    const filesBefore = await readdir(context.root);
+    const result = render(context, "monitor", { AGENT_RELAY_LOG_DIR: logDir });
+    const description = target.startsWith(".") ? "the monitor SQLite lock files"
+      : alias === "hard link" ? "AGENT_RELAY_MONITOR_LOG" : "AGENT_RELAY_MONITOR_STATE";
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, new RegExp(`${field}: must differ from ${description}`));
+    assert.deepEqual(await readdir(context.root), filesBefore);
+    if (alias === "hard link") assert.equal(await readFile(targetFile, "utf8"), '{"status":"ok"}\n');
+    else await assert.rejects(stat(targetFile), { code: "ENOENT" });
+    await assert.rejects(stat(context.output), { code: "ENOENT" });
+  });
+});
+
+test("CLI refuses to install a plist at a monitor runtime output", async (t) => {
+  for (const [target, field] of [["monitor-state.json", "AGENT_RELAY_MONITOR_STATE"], ["logs/monitor.log", "AGENT_RELAY_MONITOR_LOG"]]) {
+    await t.test(target, async (t) => {
+      const context = await fixture(t);
+      const output = path.join(context.root, "data", target);
+      const result = render(context, "monitor", {}, [path.join(templateDirectory, "monitor.plist.template"), output]);
+
+      assert.ifError(result.error);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, new RegExp(`output must differ from ${field}`));
+      assert.deepEqual(await readdir(context.root), []);
+    });
+  }
+});
+
+test("CLI checks custom plist paths as launchd and the monitor will read them", async (t) => {
+  for (const spelling of ["relative state", "relative stdout", "CDATA state", "CDATA stdout", "hard link to state with trailing slash"]) {
+    await t.test(spelling, async (t) => {
+      const context = await fixture(t);
+      const template = path.join(context.temporary, "custom.plist.template");
+      const state = path.join(context.root, "state & check.json");
+      let stateValue = "@@AGENT_RELAY_ROOT@@/state &amp; check.json";
+      let logValue = stateValue;
+      if (spelling === "relative state") stateValue = "state &amp; check.json";
+      if (spelling === "relative stdout") logValue = "state &amp; check.json";
+      if (spelling === "CDATA state") stateValue = `<![CDATA[${state}]]>`;
+      if (spelling === "CDATA stdout") logValue = `<![CDATA[${state}]]>`;
+      if (spelling === "hard link to state with trailing slash") {
+        stateValue += path.sep;
+        logValue = path.join(context.temporary, "stdout.log");
+        await writeFile(state, '{"status":"ok"}\n');
+        await link(state, logValue);
+      }
+      const filesBefore = await readdir(context.root);
+      await writeFile(template, `<?xml version="1.0"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.agent-relay.custom</string>
+  <key>WorkingDirectory</key><string>@@AGENT_RELAY_ROOT@@</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>AGENT_RELAY_MONITOR_STATE</key><string>${stateValue}</string>
+  </dict>
+  <key>StandardOutPath</key><!-- stdout --><string>${logValue}</string>
+</dict></plist>`);
+
+      const result = render(context, "monitor", {}, [template, context.output]);
+      assert.ifError(result.error);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /StandardOutPath: must differ from AGENT_RELAY_MONITOR_STATE/);
+      assert.deepEqual(await readdir(context.root), filesBefore);
+      await assert.rejects(stat(context.output), { code: "ENOENT" });
+    });
+  }
+});
+
+test("CLI leaves planned directories uncreated when they need a file's path", async (t) => {
+  for (const alias of ["output plist", "StandardOutPath"]) await t.test(alias, async (t) => {
+    const context = await fixture(t);
+    const logs = path.join(context.temporary, "logs");
+    const output = alias === "output plist" ? logs : path.join(logs, "server.log", "rendered.plist");
+    const result = render(context, "server", { AGENT_RELAY_LOG_DIR: logs }, [path.join(templateDirectory, "server.plist.template"), output]);
+
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, new RegExp(`directory must differ from ${alias === "output plist" ? "the output plist" : alias}`));
+    await assert.rejects(stat(logs), { code: "ENOENT" });
+    assert.deepEqual(await readdir(context.root), []);
+  });
+});
+
 test("CLI rejects missing and unknown placeholders before creating directories", async (t) => {
   const context = await fixture(t);
   const missing = render(context, "worker", { HOST_ID: undefined });

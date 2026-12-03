@@ -58,6 +58,25 @@ test("requestJson rejects malformed success responses and preserves HTTP errors"
   }), (error) => error.status === 502);
 });
 
+test("requestJson distinguishes an interrupted HTTP error body from an empty one", async (t) => {
+  t.mock.method(performance, "now", () => 0);
+  const interruption = new TypeError("terminated", { cause: { code: "UND_ERR_SOCKET" } });
+  const body = new ReadableStream({ start(controller) { controller.error(interruption); } });
+  await assert.rejects(requestJson("http://relay", {
+    fetchImpl: async () => new Response(body, { status: 413, headers: { "Retry-After": "2" } })
+  }), (error) => {
+    assert.equal(error.code, "ERESPONSEBODY");
+    assert.equal(error.status, 413);
+    assert.equal(error.retryAfterMs, 2000);
+    assert.equal(error.cause, interruption);
+    return true;
+  });
+
+  await assert.rejects(requestJson("http://relay", {
+    fetchImpl: async () => new Response(null, { status: 413 })
+  }), (error) => error.status === 413 && error.code === undefined && error.message === "request failed: 413");
+});
+
 test("requestJson preserves delay seconds and HTTP dates on HTTP errors", async (t) => {
   const now = Date.UTC(2026, 0, 1);
   t.mock.timers.enable({ apis: ["Date"], now });

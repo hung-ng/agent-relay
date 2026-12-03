@@ -12,6 +12,7 @@ import {
 } from "../src/files.js";
 import { normalizeRelayBaseUrl } from "../src/http.js";
 import { validateAgentId } from "../src/identifiers.js";
+import { monitorStateFiles } from "../src/monitor-files.js";
 import { defaultWorkerCapabilities } from "../src/routing.js";
 
 const execFileAsync = promisify(execFile);
@@ -116,20 +117,22 @@ async function main() {
 
   const protectedFiles = [{ filename: templatePath, description: "the input template" }];
   if (names.has("AGENT_RELAY_TOKEN_FILE")) {
-    const tokenFile = values.AGENT_RELAY_TOKEN_FILE;
-    protectedFiles.push({ filename: tokenFile, description: "AGENT_RELAY_TOKEN_FILE" });
-    await assertSeparateTokenDirectory(tokenFile, missingDirectories);
+    protectedFiles.push({ filename: values.AGENT_RELAY_TOKEN_FILE, description: "AGENT_RELAY_TOKEN_FILE" });
   }
-  await assertSeparatePlistOutput(outputPath, protectedFiles);
   const rendered = template.replace(placeholders, (_, name) => escapeXml(values[name]));
-  const logs = await validateLogPaths(rendered, plannedDirectories, protectedFiles);
+  const { logs, monitorFiles } = readLaunchdPaths(rendered);
+  const protectedFromLogs = [...protectedFiles, ...monitorFiles];
+  const protectedFromPlist = [...protectedFromLogs, ...logs];
+  await assertSeparateNewDirectories(missingDirectories, [{ filename: outputPath, description: "the output plist" }, ...protectedFromPlist]);
+  await assertSeparatePlistOutput(outputPath, protectedFromPlist);
+  await validateLogPaths(logs, plannedDirectories, protectedFromLogs);
   for (const directory of directories) await mkdir(directory, { recursive: true, mode: 0o700 });
   await writePrivateFile(outputPath, rendered, {
     async install(temporary, destination) {
-      for (const { field, filename } of logs) {
-        await assertSeparateLogPath(field, await symlinkLocations(filename), protectedFiles);
+      for (const { description, filename } of logs) {
+        await assertSeparateLogPath(description, await symlinkLocations(filename), protectedFromLogs);
       }
-      await assertSeparatePlistOutput(destination, protectedFiles);
+      await assertSeparatePlistOutput(destination, protectedFromPlist);
       await rename(temporary, destination);
     }
   });
@@ -223,15 +226,21 @@ async function assertSeparatePlistOutput(destination, protectedFiles) {
   }
 }
 
-async function assertSeparateTokenDirectory(tokenFile, missingDirectories) {
-  if (!missingDirectories.length || await stat(tokenFile).catch(ignoreUnavailableMetadata)) return;
-  const tokenNames = new Set([...await symlinkLocations(tokenFile)].map(foldFilePath));
+async function assertSeparateNewDirectories(missingDirectories, protectedFiles) {
+  const names = new Set();
   for (let directory of missingDirectories) {
     while (!await stat(directory).catch(ignoreUnavailableMetadata)) {
-      if (tokenNames.has(foldFilePath(directory))) throw new Error("directory must differ from AGENT_RELAY_TOKEN_FILE");
+      names.add(foldFilePath(directory));
       const parent = path.dirname(directory);
       if (parent === directory) break;
       directory = parent;
+    }
+  }
+  if (!names.size) return;
+  for (const { filename, description } of protectedFiles) {
+    if (await stat(filename).catch(ignoreUnavailableMetadata)) continue;
+    for (const location of await symlinkLocations(filename)) {
+      if (names.has(foldFilePath(location))) throw new Error(`directory must differ from ${description}`);
     }
   }
 }
@@ -254,15 +263,50 @@ async function assertSeparateLogPath(field, locations, protectedFiles) {
   }
 }
 
-async function validateLogPaths(plist, plannedDirectories, protectedFiles) {
+function readLaunchdPaths(plist) {
   const logs = [];
-  const logPaths = plist.replace(/<!--[\s\S]*?-->/g, "")
-    .matchAll(/<key\s*>([^<]*)<\/key\s*>\s*<string\s*>([^<]*)<\/string\s*>/g);
-  for (const [, key, value] of logPaths) {
-    const field = unescapeXml(key).trim();
-    if (field !== "StandardOutPath" && field !== "StandardErrorPath") continue;
-    const filename = unescapeXml(value);
-    if (!path.isAbsolute(filename)) continue;
+  const monitorFiles = [];
+  const logFields = new Set(["StandardOutPath", "StandardErrorPath"]);
+  const fields = readPlistStringFields(plist);
+  const workingDirectory = readPlistText(fields.findLast(({ description }) => description === "WorkingDirectory")?.value ?? "");
+  for (const { description, value } of fields) {
+    if (!logFields.has(description) && description !== "AGENT_RELAY_MONITOR_STATE" && description !== "AGENT_RELAY_MONITOR_LOG") continue;
+    let filename = readPlistText(value);
+    if (!path.isAbsolute(filename)) {
+      if (!filename || !path.isAbsolute(workingDirectory)) continue;
+      filename = linkTarget(workingDirectory, filename);
+    }
+    if (logFields.has(description)) logs.push({ filename, description });
+    else if (description === "AGENT_RELAY_MONITOR_STATE") {
+      const [stateFile, ...lockFiles] = monitorStateFiles(filename);
+      monitorFiles.push({ filename: stateFile, description });
+      monitorFiles.push(...lockFiles.map((filename) => ({ filename, description: "the monitor SQLite lock files" })));
+    } else monitorFiles.push({ filename, description });
+  }
+  return { logs, monitorFiles };
+}
+
+function readPlistStringFields(plist) {
+  const comment = /<!--(?:(?!-->)[\s\S])*-->/;
+  const cdata = /<!\[CDATA\[(?:(?!\]\]>)[\s\S])*\]\]>/;
+  const text = `(?:[^<]|${comment.source}|${cdata.source})*`;
+  const key = `<key\\s*>(${text})</key\\s*>`;
+  const string = `<string\\s*>(${text})</string\\s*>`;
+  const pairs = new RegExp(`${comment.source}|${cdata.source}|${key}(?:\\s|${comment.source})*${string}`, "g");
+  const fields = [];
+  for (const [, name, value] of plist.matchAll(pairs)) {
+    if (name !== undefined) fields.push({ description: readPlistText(name).trim(), value });
+  }
+  return fields;
+}
+
+function readPlistText(value) {
+  return value.replace(/\r\n?/g, "\n").replace(/<!\[CDATA\[([\s\S]*?)\]\]>|<!--[\s\S]*?-->|[^<]+/g, (text, literal) =>
+    literal ?? (text.startsWith("<!--") ? "" : unescapeXml(text)));
+}
+
+async function validateLogPaths(logs, plannedDirectories, protectedFiles) {
+  for (const { description: field, filename } of logs) {
     const locations = await symlinkLocations(filename);
     await assertSeparateLogPath(field, locations, protectedFiles);
     let planned;
@@ -272,9 +316,7 @@ async function validateLogPaths(plist, plannedDirectories, protectedFiles) {
       throw new Error(`${field}: ${error.message}`);
     }
     if (planned && !locations.has(planned)) await assertSeparateLogPath(field, [planned], protectedFiles);
-    logs.push({ field, filename });
   }
-  return logs;
 }
 
 async function validateLogPath(filename, plannedDirectories) {
@@ -299,9 +341,8 @@ function escapeXml(value) {
 
 function unescapeXml(value) {
   const entities = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
-  return value.replace(/\r\n?/g, "\n")
-    .replace(/&(?:#x([0-9A-Fa-f]+)|#(\d+)|(amp|lt|gt|quot|apos));/g, (_entity, hex, decimal, name) =>
-      name ? entities[name] : String.fromCodePoint(hex ? Number.parseInt(hex, 16) : Number(decimal)));
+  return value.replace(/&(?:#x([0-9A-Fa-f]+)|#(\d+)|(amp|lt|gt|quot|apos));/g, (_entity, hex, decimal, name) =>
+    name ? entities[name] : String.fromCodePoint(hex ? Number.parseInt(hex, 16) : Number(decimal)));
 }
 
 await main().catch((error) => {

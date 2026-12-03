@@ -143,6 +143,11 @@ export async function requestJson(
     } catch (error) {
       if (requestSignal?.aborted) throw requestSignal.reason;
       if (response.ok) throw Object.assign(new Error("response is not valid JSON", { cause: error }), { code: "EINVALIDJSON" });
+      if (!(error instanceof SyntaxError)) {
+        const interrupted = new Error(`could not read HTTP ${response.status} response body`, { cause: error });
+        interrupted.code = "ERESPONSEBODY";
+        throw attachHttpFailure(interrupted, failedResponse);
+      }
       value = {};
     }
     if (failedResponse) {

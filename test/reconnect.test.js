@@ -403,6 +403,57 @@ test("reconnection refreshes pending work after a pre-connection read finishes",
   assert.deepEqual(requests.filter(({ path }) => path === "/v1/pending").map(({ time }) => time - start), [0, 3000]);
 });
 
+test("incomplete event traffic does not postpone reconnect and pending replay", async (t) => {
+  const start = Date.UTC(2026, 9, 23);
+  enableRegistrationTimers(t, start);
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { log() {}, error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  const connections = [];
+  const cancellations = [];
+  let stalled;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (new URL(url).pathname === "/v1/events") {
+      connections.push(Date.now() - start);
+      if (connections.length === 1) {
+        const body = new ReadableStream({
+          start(controller) { stalled = controller; },
+          cancel() { cancellations.push(Date.now() - start); }
+        });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      }
+    }
+    return relayFetch(url, options);
+  });
+  const execute = t.mock.method(worker, "runAgentTask", async () => ({ stdout: "replayed" }));
+  await worker.start();
+  await nextTurn();
+  const encode = new TextEncoder();
+  stalled.enqueue(encode.encode("event: job.created\ndata: "));
+  for (let i = 0; i < 4; i += 1) {
+    await advanceTime(t, 10_000);
+    stalled.enqueue(encode.encode(" "));
+    await nextTurn();
+  }
+  await advanceTime(t, 5_000);
+  assert.deepEqual(cancellations, [45_000]);
+  assert.deepEqual(connections, [0]);
+
+  const job = app.store.createJob({
+    id: "missed", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "work" }
+  });
+  await advanceTime(t, 1_000);
+  await worker.drainPromise;
+  assert.deepEqual(connections, [0, 46_000]);
+  assert.equal(execute.mock.callCount(), 1);
+  assert.deepEqual(app.store.getJob(job.id).result, { stdout: "replayed" });
+});
+
 test("pending replay honors Retry-After across reconnects and heartbeats", async (t) => {
   for (const [status, retryAfter, deadline, nextPass] of [
     [429, "20", 20_000, 30_000], [503, "600", 300_000, 300_000]
@@ -1761,11 +1812,13 @@ test("delivery retries retain the original worker output", async (t) => {
     { name: "proxy 400 on a result", status: 400 },
     { name: "proxy 422 on a reply", status: 422, reply: true },
     { name: "temporary 413 on a reply", status: 413, reply: true, retryAfter: "0" },
+    { name: "interrupted 413 on a result", status: 413, interrupted: true },
+    { name: "interrupted 413 on a reply", status: 413, interrupted: true, reply: true },
     { name: "undelivered compact result", status: 413, fallbackFails: true },
     { name: "undelivered compact reply", status: 413, fallbackFails: true, reply: true },
     { name: "proxy 409 during pending replay", status: 409 }
   ];
-  for (const { name, status, reply, retryAfter, fallbackFails } of cases) await t.test(name, async (t) => {
+  for (const { name, status, reply, retryAfter, interrupted, fallbackFails } of cases) await t.test(name, async (t) => {
     const app = createServer({ dbPath: ":memory:", token: "" });
     const worker = new Worker({
       serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
@@ -1783,7 +1836,15 @@ test("delivery retries retain the original worker output", async (t) => {
       if (!rejected && pathname === deliveryRoute) {
         rejected = true;
         if (status === 409) await worker.replayPending();
-        return new Response("proxy rejected delivery", {
+        const body = interrupted ? new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"error":"'));
+          },
+          pull(controller) {
+            controller.error(new TypeError("terminated", { cause: { code: "UND_ERR_SOCKET" } }));
+          }
+        }) : "proxy rejected delivery";
+        return new Response(body, {
           status, headers: retryAfter ? { "Retry-After": retryAfter } : undefined
         });
       }
