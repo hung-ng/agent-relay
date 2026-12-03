@@ -262,21 +262,26 @@ export class Worker {
     }
   }
 
-  async handleMessage(message) {
-    if (this.stopped || this.activeMessages.has(message.id)) return;
-    this.activeMessages.add(message.id);
+  async handleMessage({ id }) {
+    if (this.stopped || this.activeMessages.has(id)) return;
+    this.activeMessages.add(id);
     try {
-      const delivery = await this.request(`/v1/messages/${encodeURIComponent(message.id)}/deliver`, { method: "POST" });
-      if (delivery.message?.status === "acknowledged") {
-        this.messageReplies.delete(message.id);
+      const route = `/v1/messages/${encodeURIComponent(id)}`;
+      const delivery = await this.request(`${route}/deliver`, { method: "POST" });
+      const message = delivery?.message;
+      if (message?.id !== id) throw new Error("delivery did not return the requested message");
+      if (message.status === "acknowledged") {
+        this.messageReplies.delete(id);
         return;
       }
-      message = delivery.message ?? message;
+      if (message.status !== "delivered" || typeof message.type !== "string" || !Object.hasOwn(message, "payload")) {
+        throw new Error("delivery returned an incomplete message");
+      }
       const body = message.payload?.body ?? JSON.stringify(message.payload);
-      const replyId = `reply:${message.id}`;
+      const replyId = `reply:${id}`;
       this.logger.log(`[${this.agentId}] message from ${message.sender}: ${body}`);
       if ((this.kind === "claude" || this.kind === "codex") && ["message", "request", "task"].includes(message.type)) {
-        let reply = this.messageReplies.get(message.id);
+        let reply = this.messageReplies.get(id);
         if (!reply) {
           let payload;
           try {
@@ -289,21 +294,21 @@ export class Worker {
             id: replyId, sender: this.agentId, recipient: message.sender, type: "reply",
             conversation_id: message.conversation_id, payload
           };
-          this.messageReplies.set(message.id, reply);
+          this.messageReplies.set(id, reply);
         }
         try { await this.request("/v1/messages", { method: "POST", body: reply }); }
         catch (error) {
           if (![400, 413, 422].includes(error.status)) throw error;
           const failure = `worker could not deliver its reply: HTTP ${error.status}`;
           reply = { ...reply, payload: { body: failure, error: failure } };
-          this.messageReplies.set(message.id, reply);
+          this.messageReplies.set(id, reply);
           await this.request("/v1/messages", { method: "POST", body: reply });
         }
       }
-      await this.request(`/v1/messages/${encodeURIComponent(message.id)}/ack`, { method: "POST" });
-      this.messageReplies.delete(message.id);
+      await this.request(`${route}/ack`, { method: "POST" });
+      this.messageReplies.delete(id);
     } finally {
-      this.activeMessages.delete(message.id);
+      this.activeMessages.delete(id);
     }
   }
 

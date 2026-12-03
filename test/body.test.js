@@ -13,7 +13,10 @@ function nestedObjects(depth) {
 
 async function httpRequest(app, method, url, text = "") {
   const response = {
-    writeHead(status) { this.status = status; },
+    writeHead(status) {
+      assert.equal(this.status, undefined, "response headers can only be sent once");
+      this.status = status;
+    },
     end(body) { this.body = JSON.parse(body); }
   };
   const [handler] = app.server.listeners("request");
@@ -29,6 +32,20 @@ test("JSON bodies reject invalid UTF-8 instead of changing their contents", asyn
       ])), (error) => error.status === 400 && /UTF-8/.test(error.message));
     });
   }
+});
+
+test("HTTP replies with an error if a legacy record cannot be serialized", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "", previousToken: "" });
+  t.after(() => app.close());
+  const logged = t.mock.method(console, "error", () => {});
+  app.store.createJob({ id: "legacy", kind: "agent.task", requestedBy: "operator", targetAgent: "worker" });
+  app.store.db.prepare("UPDATE jobs SET payload = ? WHERE id = ?").run(nestedObjects(20_000), "legacy");
+
+  const reply = await httpRequest(app, "GET", "/v1/jobs/legacy");
+  assert.equal(reply.status, 500);
+  assert.deepEqual(reply.body, { error: "internal server error" });
+  assert.equal((await httpRequest(app, "GET", "/readyz")).body.ok, true);
+  assert.ok(logged.mock.calls[0].arguments[0] instanceof RangeError);
 });
 
 test("JSON bodies preserve Unicode across every byte boundary", async () => {

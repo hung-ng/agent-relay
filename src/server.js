@@ -6,6 +6,7 @@ import { Store } from "./store.js";
 import { createMcpHandler } from "./mcp.js";
 import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
+import { sendJson } from "./http.js";
 
 const MAX_EVENT_QUEUE_BYTES = 2_097_152;
 const SQLITE_BUSY = 5;
@@ -308,16 +309,4 @@ function isNonEmptyString(value) {
 
 function isOptionalId(value) {
   return value === undefined || value === null || isNonEmptyString(value);
-}
-
-function sendJson(response, status, payload, extraHeaders = {}) {
-  if (response.writableEnded || response.destroyed) return;
-  const headers = { "content-type": "application/json; charset=utf-8", ...extraHeaders };
-  if (status === 204) {
-    response.writeHead(status);
-    response.end();
-    return;
-  }
-  response.writeHead(status, headers);
-  response.end(JSON.stringify(payload));
 }

@@ -25,6 +25,7 @@ export async function backupDatabase({
   try {
     release = await acquireMutex(path.join(backupDir, ".backup-lock.sqlite"));
     const sourceIdentity = await stat(dbPath, { bigint: true });
+    if (sourceIdentity.size === 0n) throw new Error("source database file is empty");
     const destination = await stat(backupPath, { bigint: true }).catch((error) => {
       if (error.code !== "ENOENT") throw error;
       return null;

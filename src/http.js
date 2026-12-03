@@ -1,3 +1,15 @@
+export function sendJson(response, status, payload, extraHeaders = {}) {
+  if (response.writableEnded || response.destroyed) return;
+  if (status === 204) {
+    response.writeHead(status);
+    response.end();
+    return;
+  }
+  const body = JSON.stringify(payload);
+  response.writeHead(status, { "content-type": "application/json; charset=utf-8", ...extraHeaders });
+  response.end(body);
+}
+
 export async function requestJson(
   url,
   { method = "GET", headers = {}, body, fetchImpl = fetch, timeoutMs = 30_000, signal } = {}

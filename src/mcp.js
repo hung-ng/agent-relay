@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
+import { sendJson } from "./http.js";
 
 const SERVER_INFO = {
   name: "agent-relay",
@@ -321,12 +322,6 @@ async function waitForMessage(store, agentId, timeoutMs = 10000, signal) {
     await delay(100, undefined, { signal });
   }
   return null;
-}
-
-function sendJson(response, status, payload, extraHeaders = {}) {
-  if (response.writableEnded || response.destroyed) return;
-  response.writeHead(status, { "content-type": "application/json; charset=utf-8", ...extraHeaders });
-  response.end(JSON.stringify(payload));
 }
 
 function jsonRpcError(id, code, message, data) {

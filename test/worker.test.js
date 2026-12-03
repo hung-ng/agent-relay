@@ -72,20 +72,22 @@ test("agent workers turn requests into replies", async () => {
     kind: "claude",
     logger: { log() {}, error() {} }
   });
-  worker.request = async (path, options = {}) => {
-    calls.push({ path, options });
-    return {};
-  };
-  worker.runAgentTask = async ({ prompt }) => ({ command: "claude", stdout: `answer: ${prompt}`, stderr: "", code: 0 });
-
-  await worker.handleMessage({
+  const message = {
     id: "message-1",
     sender: "codex@mini",
     recipient: "claude@book",
     type: "request",
+    status: "delivered",
     conversation_id: "conversation-1",
     payload: { body: "check the service" }
-  });
+  };
+  worker.request = async (path, options = {}) => {
+    calls.push({ path, options });
+    return path.endsWith("/deliver") ? { message } : {};
+  };
+  worker.runAgentTask = async ({ prompt }) => ({ command: "claude", stdout: `answer: ${prompt}`, stderr: "", code: 0 });
+
+  await worker.handleMessage({ id: message.id });
 
   assert.deepEqual(calls.map((call) => call.path), [
     "/v1/messages/message-1/deliver",
@@ -109,7 +111,7 @@ test("agent workers skip a duplicate message after it is acknowledged", async ()
   });
   worker.request = async (path) => {
     calls.push(path);
-    return { message: { status: "acknowledged" } };
+    return { message: { id: "message-2", status: "acknowledged" } };
   };
   worker.runAgentTask = async () => {
     throw new Error("duplicate task execution");
@@ -126,18 +128,30 @@ test("agent workers skip a duplicate message after it is acknowledged", async ()
   assert.deepEqual(calls, ["/v1/messages/message-2/deliver"]);
 });
 
+test("invalid delivery responses leave the message pending", async () => {
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", logger: { log() {} } });
+  const routes = [];
+  for (const response of [{}, { message: { id: "other", status: "acknowledged" } }, { message: { id: "message", status: "delivered" } }]) {
+    worker.request = async (route) => { routes.push(route); return response; };
+    await assert.rejects(worker.handleMessage({ id: "message" }), /delivery (did not return|returned an incomplete)/);
+  }
+  assert.deepEqual(routes, Array(3).fill("/v1/messages/message/deliver"));
+  assert.equal(worker.activeMessages.size, 0);
+});
+
 test("a failed acknowledgement resends the original reply without rerunning the task", async () => {
   const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", logger: { log() {} } });
   let executions = 0;
   let acknowledgements = 0;
   const replies = [];
+  const message = { id: "message", sender: "operator", status: "delivered", type: "request", payload: { body: "work" } };
   worker.request = async (route, options) => {
+    if (route.endsWith("/deliver")) return { message };
     if (route.endsWith("/ack") && acknowledgements++ === 0) throw new Error("acknowledgement lost");
     if (route === "/v1/messages") replies.push(options.body);
     return {};
   };
   worker.runAgentTask = async () => ({ stdout: String(++executions) });
-  const message = { id: "message", sender: "operator", type: "request", payload: { body: "work" } };
   await assert.rejects(worker.handleMessage(message), /acknowledgement lost/);
   await worker.handleMessage(message);
   assert.equal(executions, 1);

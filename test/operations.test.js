@@ -81,6 +81,26 @@ test("a backup rejects a missing source without creating an empty database", asy
   assert.deepEqual(await readdir(backupDir), []);
 });
 
+test("an empty source file cannot displace the last backup", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-empty-backup-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  const store = new Store(dbPath);
+  store.registerAgent({ id: "worker", hostId: "host" });
+  store.close();
+  const first = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+  const snapshot = await readFile(first.path);
+
+  await writeFile(dbPath, "");
+  await assert.rejects(backupDatabase({
+    dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+  }), /source database file is empty/);
+
+  assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".db")), [path.basename(first.path)]);
+  assert.deepEqual(await readFile(first.path), snapshot);
+});
+
 test("recovers a backup lock left by a dead process", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-lock-"));
   const dbPath = path.join(root, "agent-relay.db");
