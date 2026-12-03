@@ -128,17 +128,22 @@ export class Store {
     // Each row in a pending batch uses the same agent capability list.
     let cachedCapabilityJson;
     let cachedCapabilities;
-    this.db.function("relay_supports_job", options, (capabilityJson, kind, required, workflow, executionMode) => {
+    this.db.function("relay_supports_job", options, (capabilityJson, agentKind, required, jobKind, workflow, executionMode, legacyPayload) => {
       if (capabilityJson !== cachedCapabilityJson) {
         cachedCapabilities = JSON.parse(capabilityJson);
         cachedCapabilityJson = capabilityJson;
       }
       if (!supportsCapability(cachedCapabilities, required)) return 0;
-      const requiredKind = requiredAgentKindForJob({
-        workflow: JSON.parse(workflow),
-        execution_mode: JSON.parse(executionMode)
-      });
-      return Number(requiredKind === null || requiredKind === kind);
+      try {
+        // Legacy payloads can exceed SQLite's JSON depth limit and still be valid in JavaScript.
+        const payload = legacyPayload === null
+          ? { workflow: JSON.parse(workflow), execution_mode: JSON.parse(executionMode) }
+          : JSON.parse(legacyPayload);
+        const requiredKind = requiredAgentKindForJob(jobKind, payload);
+        return Number(requiredKind === null || requiredKind === agentKind);
+      } catch {
+        return 0;
+      }
     });
   }
 
@@ -333,20 +338,23 @@ export class Store {
     const agent = supportedJobsOnly ? this.db.prepare("SELECT capabilities, kind FROM agents WHERE id = ?").get(agentId) : null;
     if (supportedJobsOnly && !agent) return { messages, jobs: [] };
     const jobSupportFilter = agent ? `
-      AND CASE WHEN typeof(payload) = 'text' AND json_valid(payload)
-        THEN relay_supports_job(?, ?, required_capability, payload -> '$.workflow', payload -> '$.execution_mode')
-        ELSE 0
+      AND CASE
+        WHEN typeof(payload) <> 'text' THEN 0
+        WHEN json_valid(payload) THEN relay_supports_job(:capabilities, :agentKind, required_capability, kind,
+          payload -> '$.workflow', payload -> '$.execution_mode', NULL)
+        ELSE relay_supports_job(:capabilities, :agentKind, required_capability, kind, NULL, NULL, payload)
       END
     ` : "";
-    const jobParameters = agent ? [agentId, agent.capabilities, agent.kind, boundedLimit] : [agentId, boundedLimit];
+    const jobParameters = { agentId, limit: boundedLimit };
+    if (agent) Object.assign(jobParameters, { capabilities: agent.capabilities, agentKind: agent.kind });
     const jobs = this.db.prepare(`
       SELECT ${columns} FROM jobs
-      WHERE target_agent = ? AND status IN ('queued', 'running')
+      WHERE target_agent = :agentId AND status IN ('queued', 'running')
         AND ${ADDRESSABLE_JOB_ID}
         ${jobSupportFilter}
       ORDER BY created_at ASC
-      LIMIT ?
-    `).all(...jobParameters).map((row) => idsOnly ? { id: row.id } : this.#job(row));
+      LIMIT :limit
+    `).all(jobParameters).map((row) => idsOnly ? { id: row.id } : this.#job(row));
     return { messages, jobs };
   }
 

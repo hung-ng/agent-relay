@@ -27,7 +27,8 @@ export function requiredCapabilityForJob({ kind, capability, payload }) {
   return normalizedCapability || validateIdentifier(kind, "kind");
 }
 
-export function requiredAgentKindForJob(payload) {
+export function requiredAgentKindForJob(kind, payload) {
+  if (kind !== "agent.task") return null;
   const hasCodexMode = ["read_only", "write"].includes(payload?.execution_mode);
   return payload?.workflow || hasCodexMode ? "codex" : null;
 }

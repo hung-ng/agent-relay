@@ -594,9 +594,11 @@ test("resending a cached failure wakes the worker for the next attempt", async (
   ]);
 });
 
-test("pending work replays a requeued job while its old result is waiting to send", async (t) => {
-  for (const reconcile of [true, false]) {
-    await t.test(reconcile ? "reconciliation discards the old result" : "the relay rejects the old result", async (t) => {
+test("pending work replays a requeued job while its old result is being retried", async (t) => {
+  for (const scenario of ["reconciliation discards the old result", "the relay rejects the queued resend", "the resend is already in flight"]) {
+    await t.test(scenario, async (t) => {
+      const reconcile = scenario === "reconciliation discards the old result";
+      const inFlight = scenario === "the resend is already in flight";
       t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 9, 23) });
       const app = createServer({ dbPath: ":memory:", token: "" });
       const worker = new Worker({
@@ -604,10 +606,20 @@ test("pending work replays a requeued job while its old result is waiting to sen
         logger: { log() {}, error() {} }
       });
       const releaseMessage = Promise.withResolvers();
-      t.after(async () => { releaseMessage.resolve(); await worker.stop(); app.close(); });
+      const releaseResend = Promise.withResolvers();
+      t.after(async () => { releaseMessage.resolve(); releaseResend.resolve(); await worker.stop(); app.close(); });
       const route = "/v1/jobs/requeued";
       let deliveries = 0;
       const requests = mockTransport(t, app, () => 0, (path) => path === `${route}/complete` && deliveries++ === 0);
+      const resendStarted = Promise.withResolvers();
+      const request = worker.request.bind(worker);
+      worker.request = async (path, options) => {
+        if (inFlight && path === `${route}/complete` && deliveries === 1) {
+          resendStarted.resolve();
+          await releaseResend.promise;
+        }
+        return request(path, options);
+      };
       const messageStarted = Promise.withResolvers();
       let executions = 0;
       worker.runAgentTask = async ({ prompt }) => {
@@ -634,6 +646,10 @@ test("pending work replays a requeued job while its old result is waiting to sen
       worker.enqueueWork("message", message);
       await messageStarted.promise;
       await worker.reconcileCachedJobOutcomes();
+      if (inFlight) {
+        releaseMessage.resolve();
+        await resendStarted.promise;
+      }
 
       app.store.markStale(0);
       assert.deepEqual(app.store.requeueStaleJobs().map(({ id }) => id), [job.id]);
@@ -641,6 +657,7 @@ test("pending work replays a requeued job while its old result is waiting to sen
       await worker.replayPending();
       if (reconcile) await worker.reconcileCachedJobOutcomes();
       releaseMessage.resolve();
+      releaseResend.resolve();
       await worker.drainPromise;
 
       const completed = (await jsonRequest(app, "GET", route)).job;
@@ -650,6 +667,68 @@ test("pending work replays a requeued job while its old result is waiting to sen
       assert.equal(executions, 2);
       assert.equal(deliveries, reconcile ? 2 : 3);
       assert.equal(requests.filter(({ path }) => path === "/v1/pending").length, 1);
+    });
+  }
+});
+
+test("pending replay preserves a retry while the failure response is in flight", async (t) => {
+  const cases = [
+    { name: "first submission", resend: false, replay: true },
+    { name: "cached failure", resend: true, replay: true },
+    { name: "the original hint was consumed by the claim", resend: false, replay: false }
+  ];
+  for (const { name, resend, replay } of cases) {
+    await t.test(name, async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.UTC(2026, 9, 23) });
+      const app = createServer({ dbPath: ":memory:", token: "" });
+      const worker = new Worker({
+        serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+        logger: { log() {}, error() {} }
+      });
+      t.after(async () => { await worker.stop(); app.close(); });
+      const route = "/v1/jobs/retry";
+      let failures = 0;
+      const requests = mockTransport(t, app, (path) => path === `${route}/fail` ? 1000 : 0,
+        (path) => resend && path === `${route}/fail` && failures++ === 0);
+      let executions = 0;
+      worker.runAgentTask = async () => {
+        if (++executions === 1) throw new Error("try again");
+        return { stdout: "result" };
+      };
+
+      await worker.register();
+      const { job } = await jsonRequest(app, "POST", "/v1/jobs", {
+        id: "retry", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: "work" }
+      });
+      if (resend) {
+        const lostFailure = assert.rejects(worker.handleJob(job), /request timed out/);
+        await nextTurn();
+        await advanceTime(t, 30_000);
+        await lostFailure;
+        await worker.reconcileCachedJobOutcomes();
+      } else {
+        worker.enqueueWork("job", job);
+      }
+      await nextTurn();
+      assert.equal(app.store.getJob(job.id).status, "queued");
+      assert.equal(app.store.getJob(job.id).attempts, 1);
+      if (replay) await worker.replayPending();
+      await advanceTime(t, 1000);
+      await worker.drainPromise;
+
+      const completed = app.store.getJob(job.id);
+      if (!replay) {
+        assert.equal(completed.status, "queued");
+        assert.equal(executions, 1);
+        assert.equal(requests.filter(({ path }) => path === `${route}/claim`).length, 1);
+        return;
+      }
+      assert.equal(completed.status, "completed");
+      assert.equal(completed.attempts, 2);
+      assert.deepEqual(completed.result, { stdout: "result" });
+      assert.equal(executions, 2);
+      assert.equal(requests.filter(({ path }) => path === "/v1/pending").length, 1);
+      assert.equal(requests.filter(({ path }) => path === `${route}/claim`).length, 2);
     });
   }
 });

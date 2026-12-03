@@ -172,7 +172,7 @@ export function createServer({
         if (body.claim_token_version !== undefined && body.claim_token_version !== 1) {
           return sendJson(response, 400, { error: "unsupported claim_token_version" });
         }
-        const requiredKind = requiredAgentKindForJob(existing.payload);
+        const requiredKind = requiredAgentKindForJob(existing.kind, existing.payload);
         if (requiredKind && store.getAgent(actor)?.kind !== requiredKind) {
           return sendJson(response, 403, { error: `workflow tasks require a ${requiredKind} agent` });
         }

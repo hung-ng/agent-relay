@@ -262,6 +262,31 @@ test("host dispatch chooses a compatible Codex worker before rejecting a workflo
   assert.equal(unavailable.response.status, 409);
 });
 
+test("probe metadata does not affect worker selection, replay, or claims", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  t.after(() => app.close());
+  app.store.registerAgent({ id: "probe", hostId: "mini", kind: "probe", capabilities: ["network.probe"] });
+  const headers = { "x-agent-id": "probe" };
+
+  for (const [id, target] of [["host-probe", { source_host: "mini" }], ["targeted-probe", { target_agent: "probe" }]]) {
+    const payload = { checks: [], workflow: "uptime", execution_mode: "read_only" };
+    const { response, value } = await jsonRequest(app, "POST", "/v1/jobs", {
+      id, kind: "network.probe", requested_by: "operator", payload, ...target
+    });
+    assert.equal(response.status, 201, JSON.stringify(value));
+    assert.equal(value.job.target_agent, "probe");
+    assert.equal(value.job.payload.workflow, "uptime");
+    assert.equal(value.job.payload.execution_mode, "read_only");
+
+    const pending = await jsonRequest(app, "GET", "/v1/pending?agent_id=probe&ids_only=1&supported_jobs_only=1", undefined, headers);
+    assert.equal(pending.response.status, 200);
+    assert.ok(pending.value.jobs.some((job) => job.id === id));
+    const claimed = await jsonRequest(app, "POST", `/v1/jobs/${id}/claim`, { agent_id: "probe", claim_token_version: 1 }, headers);
+    assert.equal(claimed.response.status, 200, JSON.stringify(claimed.value));
+    assert.equal(claimed.value.job.status, "running");
+  }
+});
+
 test("workflow claims check the current agent kind and preserve earlier results", async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "" });
   t.after(() => app.close());

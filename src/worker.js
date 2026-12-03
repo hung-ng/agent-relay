@@ -276,7 +276,13 @@ export class Worker {
     const id = item?.id;
     if (this.stopped || !id) return;
     if (type === "message" && this.activeMessages.has(id)) return;
-    if (type === "job" && this.activeJobs.has(id) && !this.jobControllers.get(id)?.controller.signal.aborted) return;
+    if (type === "job" && this.activeJobs.has(id)) {
+      const active = this.jobControllers.get(id);
+      if (!active?.controller.signal.aborted) {
+        if (active?.deliveringOutcome && !cachedOutcome) active.hasPendingHint = true;
+        return;
+      }
+    }
     const key = `${type}:${id}`;
     const queued = this.pendingWork.get(key);
     const queuedOutcome = queued?.cachedOutcome ?? null;
@@ -375,21 +381,17 @@ export class Worker {
     const active = {
       controller,
       claimToken: cachedOutcome?.claimToken ?? null,
-      attempts: cachedOutcome?.attempts ?? Infinity
+      attempts: cachedOutcome?.attempts ?? Infinity,
+      deliveringOutcome: false,
+      replayAfterDelivery: false,
+      hasPendingHint
     };
     this.jobControllers.set(job.id, active);
     const signal = AbortSignal.any([this.abortController.signal, controller.signal]);
     try {
       if (cachedOutcome) {
-        try {
-          await this.deliverJobOutcome(job.id, cachedOutcome, signal);
-          return;
-        } catch (error) {
-          if (signal.aborted || error.status !== 409 || !hasPendingHint) throw error;
-          if (this.jobOutcomes.get(job.id) === cachedOutcome) this.jobOutcomes.delete(job.id);
-          active.claimToken = null;
-          active.attempts = Infinity;
-        }
+        await this.deliverJobOutcome(job.id, cachedOutcome, active, signal);
+        return;
       }
       let claimed;
       try {
@@ -409,6 +411,7 @@ export class Worker {
       job = claimed.job;
       active.claimToken = job.claim_token;
       active.attempts = job.attempts;
+      active.hasPendingHint = false;
       if (signal.aborted) return;
       let outcome = this.jobOutcomes.get(job.id);
       if (outcome?.claimToken !== job.claim_token || outcome?.attempts !== job.attempts) outcome = null;
@@ -429,20 +432,24 @@ export class Worker {
         outcome = { action, body, claimToken: job.claim_token, attempts: job.attempts };
         this.jobOutcomes.set(job.id, outcome);
       }
-      await this.deliverJobOutcome(job.id, outcome, signal);
+      await this.deliverJobOutcome(job.id, outcome, active, signal);
     } catch (error) {
       if (!signal.aborted) throw error;
     } finally {
       this.activeJobs.delete(job.id);
       this.jobControllers.delete(job.id);
+      if (active.replayAfterDelivery && active.hasPendingHint && !signal.aborted) this.enqueueWork("job", job);
     }
   }
 
-  async deliverJobOutcome(id, outcome, signal) {
+  async deliverJobOutcome(id, outcome, active, signal) {
+    if (signal.aborted) return;
     const route = `/v1/jobs/${encodeURIComponent(id)}`;
-    if (!signal.aborted) {
+    active.deliveringOutcome = true;
+    try {
+      let response;
       try {
-        await this.request(`${route}/${outcome.action}`, { method: "POST", body: outcome.body, signal });
+        response = await this.request(`${route}/${outcome.action}`, { method: "POST", body: outcome.body, signal });
       } catch (error) {
         if (signal.aborted || ![400, 413, 422].includes(error.status)) throw error;
         const { claimToken, attempts } = outcome;
@@ -451,8 +458,12 @@ export class Worker {
           body: { error: `worker could not deliver its result: HTTP ${error.status}`, retryable: false, claim_token: claimToken }
         };
         this.jobOutcomes.set(id, outcome);
-        await this.request(`${route}/fail`, { method: "POST", body: outcome.body, signal });
+        response = await this.request(`${route}/fail`, { method: "POST", body: outcome.body, signal });
       }
+      active.replayAfterDelivery = response?.job?.status === "queued";
+    } catch (error) {
+      if (signal.aborted || error.status !== 409 || !active.hasPendingHint) throw error;
+      active.replayAfterDelivery = true;
     }
     if (this.jobOutcomes.get(id) === outcome) this.jobOutcomes.delete(id);
   }

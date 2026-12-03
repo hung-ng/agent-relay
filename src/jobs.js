@@ -51,7 +51,7 @@ export function dispatchJob({ store, publish }, input) {
   }
 
   const requiredCapability = requiredCapabilityForJob({ kind: input.kind, capability: input.capability, payload });
-  const requiredKind = requiredAgentKindForJob(payload);
+  const requiredKind = requiredAgentKindForJob(input.kind, payload);
   const targetAgent = input.target_agent ?? (input.source_host ? store.findAgentForHost(input.source_host, requiredCapability, { kind: requiredKind })?.id : null);
   if (!targetAgent) throw requestError("no target agent is registered", 409);
   if (!store.agentSupports(targetAgent, requiredCapability)) throw requestError("target agent does not provide the required capability", 409);

@@ -422,6 +422,29 @@ test("pending work can exclude jobs outside the registered capabilities", (t) =>
   ]);
 });
 
+test("filtered replay includes valid deeply nested jobs from older databases", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.registerAgent({ id: "worker", hostId: "host", kind: "claude", capabilities: ["agent.task"] });
+
+  const nested = `${"[".repeat(1100)}0${"]".repeat(1100)}`;
+  for (const [id, payload] of [
+    ["ordinary", `{"prompt":"inspect","context":${nested}}`],
+    ["codex-only", `{"prompt":"inspect","workflow":"review","context":${nested}}`],
+    ["invalid", `{"prompt":"inspect","context":${nested}`]
+  ]) {
+    store.createJob({ id, kind: "agent.task", requestedBy: "operator", targetAgent: "worker", requiredCapability: "agent.task" });
+    store.db.prepare("UPDATE jobs SET payload = ? WHERE id = ?").run(payload, id);
+  }
+
+  const pending = () => store.getPendingWork("worker", 200, { idsOnly: true, supportedJobsOnly: true }).jobs;
+  assert.deepEqual(pending(), [{ id: "ordinary" }]);
+  assert.equal(store.getJob("ordinary").payload.prompt, "inspect");
+
+  store.registerAgent({ id: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"] });
+  assert.deepEqual(new Set(pending().map(({ id }) => id)), new Set(["ordinary", "codex-only"]));
+});
+
 test("pending recovery accepts Unicode IDs in UTF-16 databases", async (t) => {
   for (const encoding of ["UTF-16le", "UTF-16be"]) await t.test(encoding, async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-utf16-"));
