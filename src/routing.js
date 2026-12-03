@@ -27,6 +27,11 @@ export function requiredCapabilityForJob({ kind, capability, payload }) {
   return normalizedCapability || validateIdentifier(kind, "kind");
 }
 
+export function requiredAgentKindForJob(payload) {
+  const hasCodexMode = ["read_only", "write"].includes(payload?.execution_mode);
+  return payload?.workflow || hasCodexMode ? "codex" : null;
+}
+
 export function normalizeCapabilities(capabilities) {
   if (!Array.isArray(capabilities)) return [];
   return [...new Set(capabilities.map(normalizeCapability).filter(Boolean))];

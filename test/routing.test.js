@@ -262,6 +262,53 @@ test("host dispatch chooses a compatible Codex worker before rejecting a workflo
   assert.equal(unavailable.response.status, 409);
 });
 
+test("workflow claims check the current agent kind and preserve earlier results", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  t.after(() => app.close());
+  const register = async (kind) => {
+    const { response } = await jsonRequest(app, "POST", "/v1/agents/register", {
+      id: "worker", host_id: "host", kind, capabilities: ["agent.task"]
+    });
+    assert.equal(response.status, 200);
+  };
+  const headers = { "x-agent-id": "worker" };
+  const claim = (id) => jsonRequest(app, "POST", `/v1/jobs/${id}/claim`, {
+    agent_id: "worker", claim_token_version: 1
+  }, headers);
+
+  await register("codex");
+  for (const id of ["running", "queued"]) {
+    const { response } = await jsonRequest(app, "POST", "/v1/jobs", {
+      id, kind: "agent.task", requested_by: "operator", target_agent: "worker",
+      payload: { workflow: "review", prompt: "inspect" }
+    });
+    assert.equal(response.status, 201);
+  }
+  const earlier = await claim("running");
+  assert.equal(earlier.response.status, 200);
+  const token = earlier.value.job.claim_token;
+
+  await register("claude");
+  for (const id of ["running", "queued"]) {
+    const rejected = await claim(id);
+    assert.equal(rejected.response.status, 403);
+    assert.match(rejected.value.error, /require a codex agent/);
+  }
+  assert.equal(app.store.getJob("queued").status, "queued");
+  assert.equal(app.store.getJob("queued").attempts, 0);
+
+  const complete = await jsonRequest(app, "POST", "/v1/jobs/running/complete", {
+    result: { ok: true }, claim_token: token
+  }, headers);
+  assert.equal(complete.response.status, 200);
+  assert.equal(complete.value.job.status, "completed");
+
+  await register("codex");
+  const resumed = await claim("queued");
+  assert.equal(resumed.response.status, 200);
+  assert.equal(resumed.value.job.attempts, 1);
+});
+
 test("readiness reports the relay is available", async (t) => {
   const app = createServer({ dbPath: ":memory:", token: "" });
   t.after(() => app.close());

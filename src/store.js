@@ -13,6 +13,7 @@ import {
   messageTypeExpectsReply,
   normalizeCapabilities,
   normalizeMetadata,
+  requiredAgentKindForJob,
   supportsCapability
 } from "./routing.js";
 
@@ -124,9 +125,21 @@ export class Store {
     });
     // The callback reads legacy text the same way message delivery does, including truncation at NUL.
     this.db.function("relay_message_type_expects_reply", options, (type) => Number(messageTypeExpectsReply(type)));
-    this.db.function("relay_supports_capability", options, (capabilities, required) =>
-      Number(supportsCapability(JSON.parse(capabilities), required))
-    );
+    // Each row in a pending batch uses the same agent capability list.
+    let cachedCapabilityJson;
+    let cachedCapabilities;
+    this.db.function("relay_supports_job", options, (capabilityJson, kind, required, workflow, executionMode) => {
+      if (capabilityJson !== cachedCapabilityJson) {
+        cachedCapabilities = JSON.parse(capabilityJson);
+        cachedCapabilityJson = capabilityJson;
+      }
+      if (!supportsCapability(cachedCapabilities, required)) return 0;
+      const requiredKind = requiredAgentKindForJob({
+        workflow: JSON.parse(workflow),
+        execution_mode: JSON.parse(executionMode)
+      });
+      return Number(requiredKind === null || requiredKind === kind);
+    });
   }
 
   close() {
@@ -306,15 +319,20 @@ export class Store {
       ORDER BY created_at ASC
       LIMIT ?
     `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#message(row));
-    const capabilityFilter = supportedJobsOnly
-      ? "AND relay_supports_capability((SELECT capabilities FROM agents WHERE id = ?), required_capability)"
-      : "";
-    const jobParameters = supportedJobsOnly ? [agentId, agentId, boundedLimit] : [agentId, boundedLimit];
+    const agent = supportedJobsOnly ? this.db.prepare("SELECT capabilities, kind FROM agents WHERE id = ?").get(agentId) : null;
+    if (supportedJobsOnly && !agent) return { messages, jobs: [] };
+    const jobSupportFilter = agent ? `
+      AND CASE WHEN typeof(payload) = 'text' AND json_valid(payload)
+        THEN relay_supports_job(?, ?, required_capability, payload -> '$.workflow', payload -> '$.execution_mode')
+        ELSE 0
+      END
+    ` : "";
+    const jobParameters = agent ? [agentId, agent.capabilities, agent.kind, boundedLimit] : [agentId, boundedLimit];
     const jobs = this.db.prepare(`
       SELECT ${columns} FROM jobs
       WHERE target_agent = ? AND status IN ('queued', 'running')
         AND ${ADDRESSABLE_JOB_ID}
-        ${capabilityFilter}
+        ${jobSupportFilter}
       ORDER BY created_at ASC
       LIMIT ?
     `).all(...jobParameters).map((row) => idsOnly ? { id: row.id } : this.#job(row));

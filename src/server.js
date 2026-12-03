@@ -7,6 +7,7 @@ import { createMcpHandler } from "./mcp.js";
 import { dispatchJob } from "./jobs.js";
 import { readJsonBody } from "./body.js";
 import { sendJson } from "./http.js";
+import { requiredAgentKindForJob } from "./routing.js";
 
 const MAX_EVENT_QUEUE_BYTES = 2_097_152;
 const SQLITE_BUSY = 5;
@@ -171,6 +172,10 @@ export function createServer({
         }
         if (body.claim_token_version !== undefined && body.claim_token_version !== 1) {
           return sendJson(response, 400, { error: "unsupported claim_token_version" });
+        }
+        const requiredKind = requiredAgentKindForJob(existing.payload);
+        if (requiredKind && store.getAgent(actor)?.kind !== requiredKind) {
+          return sendJson(response, 403, { error: `workflow tasks require a ${requiredKind} agent` });
         }
         const job = store.claimJob(id, actor, { withToken: body.claim_token_version === 1 });
         return job ? sendJson(response, 200, { job }) : sendJson(response, 409, { error: "job is not available" });

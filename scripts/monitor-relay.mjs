@@ -16,21 +16,27 @@ export async function checkRelay({
   const url = normalizeRelayBaseUrl(baseUrl, "AGENT_RELAY_MONITOR_URL");
   const headers = token ? { authorization: `Bearer ${token}` } : {};
   const controller = new AbortController();
-  let health, readiness, agents;
+  const readCheck = async (route) => {
+    const body = await requestJson(`${url}${route}`, { headers, fetchImpl, timeoutMs, signal: controller.signal });
+    assertRelayCheck(route, body);
+    return body;
+  };
   try {
-    [health, readiness, agents] = await Promise.all(["/healthz", "/readyz", "/v1/agents"].map(async (route) => {
-      const body = await requestJson(`${url}${route}`, { headers, fetchImpl, timeoutMs, signal: controller.signal });
-      assertRelayCheck(route, body);
-      return body;
-    }));
+    const [health, readiness, agent] = await Promise.all([
+      readCheck("/healthz"),
+      readCheck("/readyz"),
+      readCheck("/v1/agents").then(({ agents }) => {
+        const worker = agents.find((candidate) => candidate?.id === expectedAgentId);
+        if (!worker) throw new Error(`expected agent is missing: ${expectedAgentId}`);
+        if (worker.status !== "online") throw new Error(`expected agent is ${worker.status}: ${expectedAgentId}`);
+        if (expectedCapability && (!Array.isArray(worker.capabilities) || !worker.capabilities.includes(expectedCapability))) {
+          throw new Error(`agent is missing capability ${expectedCapability}: ${expectedAgentId}`);
+        }
+        return worker;
+      })
+    ]);
+    return { ok: true, health, readiness, agent };
   } finally { controller.abort(); }
-  const agent = agents.agents.find((candidate) => candidate?.id === expectedAgentId);
-  if (!agent) throw new Error(`expected agent is missing: ${expectedAgentId}`);
-  if (agent.status !== "online") throw new Error(`expected agent is ${agent.status}: ${expectedAgentId}`);
-  if (expectedCapability && (!Array.isArray(agent.capabilities) || !agent.capabilities.includes(expectedCapability))) {
-    throw new Error(`agent is missing capability ${expectedCapability}: ${expectedAgentId}`);
-  }
-  return { ok: true, health, readiness, agent };
 }
 
 export async function runMonitor({

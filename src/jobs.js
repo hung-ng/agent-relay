@@ -1,4 +1,4 @@
-import { normalizeJobPayload, requiredCapabilityForJob } from "./routing.js";
+import { normalizeJobPayload, requiredAgentKindForJob, requiredCapabilityForJob } from "./routing.js";
 import { executionModeForWorkflow } from "./workflows.js";
 import { normalizeRecordId, validateAgentId, validateIdentifier } from "./identifiers.js";
 
@@ -51,12 +51,12 @@ export function dispatchJob({ store, publish }, input) {
   }
 
   const requiredCapability = requiredCapabilityForJob({ kind: input.kind, capability: input.capability, payload });
-  const requiresCodex = Boolean(payload.workflow) || ["read_only", "write"].includes(payload.execution_mode);
-  const targetAgent = input.target_agent ?? (input.source_host ? store.findAgentForHost(input.source_host, requiredCapability, { kind: requiresCodex ? "codex" : null })?.id : null);
+  const requiredKind = requiredAgentKindForJob(payload);
+  const targetAgent = input.target_agent ?? (input.source_host ? store.findAgentForHost(input.source_host, requiredCapability, { kind: requiredKind })?.id : null);
   if (!targetAgent) throw requestError("no target agent is registered", 409);
   if (!store.agentSupports(targetAgent, requiredCapability)) throw requestError("target agent does not provide the required capability", 409);
-  if (requiresCodex && store.getAgent(targetAgent)?.kind !== "codex") {
-    throw requestError("workflow tasks require a codex agent", 409);
+  if (requiredKind && store.getAgent(targetAgent)?.kind !== requiredKind) {
+    throw requestError(`workflow tasks require a ${requiredKind} agent`, 409);
   }
   const job = store.createJob({
     id,

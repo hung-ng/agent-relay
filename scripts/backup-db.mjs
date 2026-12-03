@@ -2,7 +2,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { chmod, mkdir, open, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 
 const BACKUP_FILENAME = /^agent-relay-\d{8}T\d{9}Z\.db$/;
 const PARTIAL_SUFFIX = ".partial";
@@ -15,14 +15,12 @@ export async function backupDatabase({
 } = {}) {
   if (!dbPath || dbPath === ":memory:") throw new Error("a file-backed SQLite database is required");
   const keep = Math.max(1, Number.isFinite(retention) ? Math.floor(retention) : 7);
-  const stamp = clock().toISOString().replace(/[-:]/g, "").replace(".", "");
+  const timestamp = clock().getTime();
   await mkdir(backupDir, { recursive: true, mode: 0o700 });
-  const backupPath = path.join(backupDir, `agent-relay-${stamp}.db`);
-  const partialPath = `${backupPath}${PARTIAL_SUFFIX}`;
   const sourceIdentity = await readSourceIdentity(dbPath);
   let source;
   let release;
-  let ownsPartial = false;
+  let ownedPartialPath;
   try {
     release = await acquireMutex(path.join(backupDir, ".backup-lock.sqlite"));
     await readSourceIdentity(dbPath, sourceIdentity);
@@ -32,14 +30,10 @@ export async function backupDatabase({
       throw new Error("source database file is empty");
     }
     const sourceHasSchema = hasSchema(source);
-    const destination = await stat(backupPath, { bigint: true }).catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-      return null;
-    });
-    if (destination && sameFile(destination, sourceIdentity)) throw new Error("backup destination must differ from the source database");
     await cleanPartialBackups(backupDir, dbPath, sourceIdentity);
+    const { backupPath, partialPath } = await findBackupPaths(backupDir, timestamp, sourceIdentity);
     await writeFile(partialPath, "", { flag: "wx", mode: 0o600 });
-    ownsPartial = true;
+    ownedPartialPath = partialPath;
     source.exec(`VACUUM INTO '${escapeSqlString(partialPath)}'`);
     source.close();
     source = null;
@@ -50,7 +44,7 @@ export async function backupDatabase({
     await syncPath(partialPath, "r+");
     await readSourceIdentity(dbPath, sourceIdentity);
     await rename(partialPath, backupPath);
-    ownsPartial = false;
+    ownedPartialPath = null;
     if (process.platform === "darwin" || process.platform === "linux") await syncPath(backupDir, "r");
 
     const removed = await pruneBackups(backupDir, keep, path.basename(backupPath), dbPath, sourceIdentity);
@@ -60,9 +54,30 @@ export async function backupDatabase({
       source?.close();
     } finally {
       try {
-        if (ownsPartial) await unlink(partialPath).catch(() => {});
+        if (ownedPartialPath) await unlink(ownedPartialPath).catch(() => {});
       } finally { release?.(); }
     }
+  }
+}
+
+async function findBackupPaths(backupDir, timestamp, sourceIdentity) {
+  for (let time = timestamp; ; time += 1) {
+    const stamp = new Date(time).toISOString().replace(/[-:]/g, "").replace(".", "");
+    const backupPath = path.join(backupDir, `agent-relay-${stamp}.db`);
+    const partialPath = `${backupPath}${PARTIAL_SUFFIX}`;
+    const entry = await statIfExists(lstat, backupPath);
+    const destination = entry?.isSymbolicLink() ? await statIfExists(stat, backupPath) : entry;
+    if (destination && sameFile(destination, sourceIdentity)) throw new Error("backup destination must differ from the source database");
+    if (!entry && !(await statIfExists(lstat, partialPath))) return { backupPath, partialPath };
+  }
+}
+
+async function statIfExists(readStat, filename) {
+  try {
+    return await readStat(filename, { bigint: true });
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return null;
   }
 }
 

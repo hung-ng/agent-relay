@@ -401,17 +401,25 @@ test("pending work can exclude jobs outside the registered capabilities", (t) =>
   for (const [id, requiredCapability] of [
     ["unsupported", "retired-capability"],
     ["blank", " \t"],
+    ["bad-payload", null],
     ["legacy", null],
     ["supported", "\u00a0active-capability\t"]
   ]) {
     store.createJob({ id, kind: "agent.task", requestedBy: "operator", targetAgent: "worker", requiredCapability });
   }
   store.db.prepare("UPDATE jobs SET created_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run("unsupported");
+  store.db.prepare("UPDATE jobs SET payload = '{', created_at = '2000-01-02T00:00:00.000Z' WHERE id = ?").run("bad-payload");
 
   const unfiltered = store.getPendingWork("worker", 1, { idsOnly: true });
   assert.deepEqual(unfiltered.jobs, [{ id: "unsupported" }]);
   const filtered = store.getPendingWork("worker", 2, { supportedJobsOnly: true });
   assert.deepEqual(new Set(filtered.jobs.map(({ id }) => id)), new Set(["legacy", "supported"]));
+
+  store.db.prepare("DELETE FROM agents WHERE id = ?").run("worker");
+  assert.deepEqual(store.getPendingWork("worker", 2, { idsOnly: true, supportedJobsOnly: true }).jobs, []);
+  assert.deepEqual(store.getPendingWork("worker", 2, { idsOnly: true }).jobs, [
+    { id: "unsupported" }, { id: "bad-payload" }
+  ]);
 });
 
 test("pending recovery accepts Unicode IDs in UTF-16 databases", async (t) => {

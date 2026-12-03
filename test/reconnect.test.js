@@ -471,3 +471,47 @@ test("worker replay skips jobs for capabilities it no longer advertises", async 
     assert.equal(job.attempts, 0);
   }
 });
+
+test("worker replay keeps incompatible workflows queued after a kind change", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus",
+    agentId: "worker",
+    hostId: "host",
+    kind: "claude",
+    capabilities: ["agent.task"],
+    logger: { log() {}, error() {} }
+  });
+  t.after(async () => { await worker.stop(); app.close(); });
+  const requests = mockTransport(t, app);
+  const executed = [];
+  worker.runAgentTask = async ({ prompt }) => { executed.push(prompt); return { stdout: prompt }; };
+
+  await jsonRequest(app, "POST", "/v1/agents/register", {
+    id: "worker", host_id: "host", kind: "codex", capabilities: ["agent.task"]
+  });
+  const dispatch = (id, mode) => jsonRequest(app, "POST", "/v1/jobs", {
+    id, kind: "agent.task", requested_by: "operator", target_agent: "worker",
+    payload: { prompt: id, ...mode }
+  });
+  for (let i = 0; i < 201; i++) {
+    await dispatch(`older-${i}`, i % 2 === 0 ? { workflow: "review" } : { execution_mode: "read_only" });
+  }
+  app.store.db.exec("UPDATE jobs SET created_at = '2000-01-01T00:00:00.000Z'");
+  await dispatch("ordinary");
+
+  await worker.start();
+  await nextTurn();
+  await worker.drainPromise;
+
+  assert.equal(app.store.getJob("ordinary").status, "completed");
+  assert.deepEqual(executed, ["ordinary"]);
+  assert.deepEqual(requests.filter(({ path }) => path.endsWith("/claim")).map(({ path }) => path), [
+    "/v1/jobs/ordinary/claim"
+  ]);
+  for (let i = 0; i < 201; i++) {
+    const job = app.store.getJob(`older-${i}`);
+    assert.equal(job.status, "queued");
+    assert.equal(job.attempts, 0);
+  }
+});

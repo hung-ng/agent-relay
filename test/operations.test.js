@@ -85,11 +85,13 @@ test("a backup rejects a missing source without creating an empty database", asy
 });
 
 test("backup keeps the previous snapshot if the new snapshot cannot be flushed", async (t) => {
-  const targets = ["snapshot file"];
-  if (["darwin", "linux"].includes(process.platform)) targets.push("backup directory");
+  const cases = [["snapshot file", false]];
+  if (["darwin", "linux"].includes(process.platform)) {
+    cases.push(["backup directory", false], ["backup directory", true]);
+  }
 
-  for (const target of targets) {
-    await t.test(target, async (t) => {
+  for (const [target, repeatsTimestamp] of cases) {
+    await t.test(repeatsTimestamp ? `${target} with the previous timestamp` : target, async (t) => {
       const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-sync-"));
       t.after(() => rm(root, { recursive: true, force: true }));
       const dbPath = path.join(root, "relay.db");
@@ -99,6 +101,9 @@ test("backup keeps the previous snapshot if the new snapshot cannot be flushed",
         dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z")
       });
       const previousContents = await readFile(previous.path);
+      const store = new Store(dbPath);
+      store.registerAgent({ id: "new-worker", hostId: "host" });
+      store.close();
       const partial = path.join(backupDir, "agent-relay-20261021T120000000Z.db.partial");
       const failedPath = target === "snapshot file" ? partial : backupDir;
       const open = fs.open;
@@ -115,17 +120,33 @@ test("backup keeps the previous snapshot if the new snapshot cannot be flushed",
       syncBuiltinESMExports();
       try {
         await assert.rejects(backupDatabase({
-          dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+          dbPath, backupDir, retention: 1,
+          clock: () => new Date(repeatsTimestamp ? "2026-10-20T12:00:00.000Z" : "2026-10-21T12:00:00.000Z")
         }), { message: `${target} sync failed` });
       } finally {
         openBackup.mock.restore();
         syncBuiltinESMExports();
       }
 
-      assert.deepEqual(await readFile(previous.path), previousContents);
-      await assert.rejects(access(partial), { code: "ENOENT" });
+      assert.ok((await readFile(previous.path)).equals(previousContents), "previous snapshot content changed");
+      assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".partial")), []);
     });
   }
+});
+
+test("repeated backup timestamps use distinct snapshot names", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-repeated-timestamp-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  new Store(dbPath).close();
+  const options = { dbPath, backupDir, retention: 3, clock: () => new Date("2026-10-20T23:59:59.999Z") };
+  const backups = [];
+  for (let index = 0; index < 3; index++) backups.push(await backupDatabase(options));
+
+  const expected = ["agent-relay-20261020T235959999Z.db", "agent-relay-20261021T000000000Z.db", "agent-relay-20261021T000000001Z.db"];
+  assert.deepEqual(backups.map(({ path: filename }) => path.basename(filename)), expected);
+  assert.deepEqual((await readdir(backupDir)).filter((name) => name.endsWith(".db")).sort(), expected);
 });
 
 test("an empty source file cannot displace the last backup", async (t) => {
@@ -535,16 +556,18 @@ test("monitor updates health state when its log cannot be written", async (t) =>
 });
 
 test("monitor aborts remaining requests after a failed check", async (t) => {
-  for (const [status, body, expected] of [
-    [503, { error: "unavailable" }, /unavailable/],
-    [200, { ok: false, service: "agent-relay" }, /relay health check did not report success/]
+  for (const [route, status, body, expected] of [
+    ["/healthz", 503, { error: "unavailable" }, /unavailable/],
+    ["/healthz", 200, { ok: false, service: "agent-relay" }, /relay health check did not report success/],
+    ["/v1/agents", 200, { agents: [{ id: "probe@test", status: "offline" }] }, /expected agent is offline: probe@test/]
   ]) {
-    await t.test(`health endpoint returns ${status}`, async () => {
+    await t.test(`${route} returns ${status}`, async () => {
       let aborted = 0;
       await assert.rejects(checkRelay({
+        expectedAgentId: "probe@test",
         timeoutMs: 100,
         fetchImpl: async (url, { signal }) => {
-          if (new URL(url).pathname === "/healthz") return Response.json(body, { status });
+          if (new URL(url).pathname === route) return Response.json(body, { status });
           return new Promise((resolve, reject) => signal.addEventListener("abort", () => {
             aborted += 1;
             reject(signal.reason);
