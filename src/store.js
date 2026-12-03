@@ -250,28 +250,23 @@ export class Store {
   }
 
   requeueStaleJobs() {
-    // SQLite truncates legacy NUL IDs on read. Use row IDs for maintenance.
     const rows = this.db.prepare(`
-      SELECT jobs.rowid AS store_rowid, jobs.*
-      FROM jobs
-      INNER JOIN agents ON agents.id = jobs.target_agent
-      WHERE jobs.status = 'running' AND agents.status = 'offline'
-      ORDER BY jobs.created_at ASC
-    `).all();
+      UPDATE jobs
+      SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
+          error = 'target agent went offline before completing the job',
+          completed_at = CASE WHEN attempts >= max_attempts THEN ? ELSE NULL END,
+          started_at = NULL, claimed_by = NULL, claim_token = NULL
+      WHERE status = 'running' AND target_agent IN (SELECT id FROM agents WHERE status = 'offline')
+      RETURNING *, ${ADDRESSABLE_JOB_ID} AS addressable
+    `).all(now()).filter((row) => row.addressable);
     const jobs = [];
+    rows.sort((left, right) => left.created_at.localeCompare(right.created_at));
     for (const row of rows) {
-      const existing = this.#job(row);
-      const error = "target agent went offline before completing the job";
-      const terminal = existing.attempts >= existing.max_attempts;
-      const result = this.db.prepare(`
-        UPDATE jobs
-        SET status = ?, error = ?, completed_at = ?, started_at = NULL, claimed_by = NULL, claim_token = NULL
-        WHERE rowid = ? AND status = 'running' AND claim_token IS ? AND attempts = ?
-          AND EXISTS (SELECT 1 FROM agents WHERE agents.id = jobs.target_agent AND agents.status = 'offline')
-      `).run(terminal ? "failed" : "queued", error, terminal ? now() : null, row.store_rowid, existing.claim_token, existing.attempts);
-      if (result.changes > 0) {
-        const updated = this.db.prepare(`SELECT * FROM jobs WHERE rowid = ? AND ${ADDRESSABLE_JOB_ID}`).get(row.store_rowid);
-        if (updated) jobs.push(this.#job(updated));
+      try {
+        jobs.push(this.#job(row));
+      } catch (error) {
+        // Recovery can update job state even when old JSON cannot be included in an event.
+        if (!(error instanceof SyntaxError)) throw error;
       }
     }
     return jobs;

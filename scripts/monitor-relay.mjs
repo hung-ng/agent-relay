@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { closeSync, lstatSync, openSync } from "node:fs";
-import { appendFile, lstat, mkdir, readFile } from "node:fs/promises";
+import { chmodSync, closeSync, lstatSync, openSync } from "node:fs";
+import { lstat, mkdir, open, readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { assertRelayCheck, normalizeRelayBaseUrl, requestJson } from "../src/http.js";
+import { jsonExceedsDepth } from "../src/body.js";
+import { assertRelayCheck, normalizeRelayBaseUrl, requestJson, stringifyRelayJson } from "../src/http.js";
 import { writePrivateFile } from "../src/files.js";
 
 const STATE_LOCK_TIMEOUT_MS = 5_000;
@@ -103,7 +104,8 @@ async function reserveCheck(stateFile) {
 async function publishState(stateFile, event) {
   await withStateTransaction(stateFile, async () => {
     if ((await readStateSequence(stateFile)) >= event.check_sequence) return;
-    await writePrivateFile(stateFile, `${JSON.stringify(event, null, 2)}\n`);
+    const state = stringifyRelayJson(event, jsonExceedsDepth(event) ? undefined : 2);
+    await writePrivateFile(stateFile, `${state}\n`);
   });
 }
 
@@ -126,7 +128,9 @@ async function withStateTransaction(stateFile, operation) {
     closeSync(openSync(filename, "wx", 0o600));
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
-    if (!lstatSync(filename).isFile()) throw new Error("monitor state lock must be a regular file");
+    const entry = lstatSync(filename);
+    if (!entry.isFile() || entry.nlink !== 1) throw new Error("monitor state lock must be a regular file without aliases");
+    if ((entry.mode & 0o777) !== 0o600) chmodSync(filename, 0o600);
   }
   const database = new DatabaseSync(filename);
   try {
@@ -152,13 +156,19 @@ async function withStateTransaction(stateFile, operation) {
 
 async function appendLog(logFile, event) {
   await mkdir(path.dirname(logFile), { recursive: true, mode: 0o700 });
-  await appendFile(logFile, `${JSON.stringify(event)}\n`, { mode: 0o600 });
+  const line = Buffer.from(`${stringifyRelayJson(event)}\n`);
+  const handle = await open(logFile, "a", 0o600);
+  try {
+    // One append keeps concurrent writes from splitting a JSON log record.
+    const { bytesWritten } = await handle.write(line);
+    if (bytesWritten !== line.length) throw new Error("monitor log record was only partially written");
+  } finally { await handle.close(); }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   runMonitor()
-    .then((result) => console.log(JSON.stringify(result)))
+    .then((result) => console.log(stringifyRelayJson(result)))
     .catch((error) => {
       console.error(`relay monitor failed: ${error.message}`);
       process.exitCode = 1;

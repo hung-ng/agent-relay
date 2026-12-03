@@ -130,6 +130,21 @@ test("CLI prepares the monitor's data log directory when launchd logs use anothe
   lintPlist(t, context.output);
 });
 
+test("CLI uses the relay port for the monitor URL unless it is set explicitly", async (t) => {
+  const cases = [
+    ["default", {}, "http://127.0.0.1:8787"],
+    ["custom port", { AGENT_RELAY_PORT: "9188" }, "http://127.0.0.1:9188"],
+    ["explicit URL", { AGENT_RELAY_PORT: "unused", AGENT_RELAY_MONITOR_URL: "https://relay.example.invalid/prefix" }, "https://relay.example.invalid/prefix"]
+  ];
+  for (const [name, overrides, url] of cases) await t.test(name, async (t) => {
+    const context = await fixture(t);
+    succeeded(render(context, "monitor", overrides));
+    const content = await readFile(context.output, "utf8");
+    const rendered = content.match(/<key>AGENT_RELAY_MONITOR_URL<\/key>\s*<string>(.*?)<\/string>/)?.[1];
+    assert.equal(rendered, url);
+  });
+});
+
 test("CLI renders optional previous credentials only for the coordinator", async (t) => {
   const context = await fixture(t);
   succeeded(render(context, "server", { AGENT_RELAY_TOKEN: "new-token", AGENT_RELAY_PREVIOUS_TOKEN: "old-token<&" }));
@@ -217,6 +232,7 @@ test("CLI validates inputs before mutations and preserves the installed plist on
     ["worker URL query", "worker", { AGENT_RELAY_URL: "https://relay.example.invalid/team?region=local" }, /AGENT_RELAY_URL must not include a query or fragment/],
     ["monitor URL fragment", "monitor", { AGENT_RELAY_MONITOR_URL: "https://relay.example.invalid/team#status" }, /AGENT_RELAY_MONITOR_URL must not include a query or fragment/],
     ["invalid port", "server", { AGENT_RELAY_PORT: "65536" }, /AGENT_RELAY_PORT must be an integer/],
+    ["invalid monitor fallback port", "monitor", { AGENT_RELAY_PORT: "9188/path" }, /AGENT_RELAY_PORT must be an integer/],
     ["invalid timeout", "worker", { AGENT_RELAY_TASK_TIMEOUT_MS: "0" }, /AGENT_RELAY_TASK_TIMEOUT_MS must be an integer/],
     ["invalid retention", "backup", { AGENT_RELAY_BACKUP_RETENTION: "1.5" }, /AGENT_RELAY_BACKUP_RETENTION must be an integer/]
   ];

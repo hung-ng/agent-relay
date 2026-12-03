@@ -315,6 +315,43 @@ test("legacy invalid rows do not prevent reopening or stale job recovery", async
   assert.equal(reopened.db.prepare("SELECT status FROM jobs WHERE id = ?").get("legacy\0row").status, "queued");
 });
 
+test("stale recovery advances healthy jobs even when other stored job JSON is unreadable", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.registerAgent({ id: "worker", hostId: "host" });
+  store.registerAgent({ id: "online", hostId: "host" });
+  const entries = [
+    ["bad-payload", "worker", 1, "2001-01-01T00:00:00.000Z"],
+    ["valid-late", "worker", 2, "2001-01-04T00:00:00.000Z"],
+    ["valid-early", "worker", 1, "2001-01-03T00:00:00.000Z"],
+    ["bad-result", "worker", 2, "2001-01-02T00:00:00.000Z"],
+    ["active", "online", 2, "2001-01-05T00:00:00.000Z"]
+  ];
+  for (const [id, targetAgent, maxAttempts, timestamp] of entries) {
+    store.createJob({ id, kind: "agent.task", requestedBy: "operator", targetAgent, maxAttempts });
+    store.claimJob(id, targetAgent);
+    store.db.prepare("UPDATE jobs SET created_at = ? WHERE id = ?").run(timestamp, id);
+  }
+  store.db.exec(`
+    UPDATE jobs SET payload = '{' WHERE id = 'bad-payload';
+    UPDATE jobs SET result = '[' WHERE id = 'bad-result';
+    UPDATE agents SET status = 'offline' WHERE id = 'worker';
+  `);
+
+  const recovered = store.refreshStaleJobs();
+
+  assert.deepEqual(recovered.map(({ id, status, attempts, claim_token }) => [id, status, attempts, claim_token]), [
+    ["valid-early", "failed", 1, null], ["valid-late", "queued", 1, null]
+  ]);
+  assert.ok(recovered[0].completed_at);
+  assert.equal(recovered[1].completed_at, null);
+  assert.deepEqual(store.db.prepare(`
+    SELECT status, payload, result FROM jobs WHERE id IN ('bad-payload', 'bad-result') ORDER BY id
+  `).all().map(({ status, payload, result }) => [status, payload, result]), [["failed", "{", null], ["queued", "{}", "["]]);
+  assert.equal(store.getJob("active").status, "running");
+  assert.deepEqual(store.refreshStaleJobs(), []);
+});
+
 test("stale legacy IDs cannot notify a different running job", async (t) => {
   for (const [name, storedId, validId] of [
     ["NUL truncation", Buffer.from("shared\0legacy"), "shared"],

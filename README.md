@@ -261,7 +261,7 @@ Before using a remote worker, choose the server bind address, private URL, port,
 
 The server can also run a daily SQLite backup and a minute-by-minute monitor. Render `backup.plist.template` and `monitor.plist.template` with the same `AGENT_RELAY_ROOT`, `AGENT_RELAY_DATA`, and `AGENT_RELAY_LOG_DIR` values. Set `AGENT_RELAY_BACKUP_RETENTION` to the number of daily copies to keep. The monitor checks `/healthz`, `/readyz`, and the expected online worker capability, then records its last result in `data/monitor-state.json`.
 
-The monitor checks all three endpoints concurrently with a ten-second request timeout and requires successful health and readiness payloads. Concurrent checks each append a log entry. The monitor updates its state file atomically with the result of the most recently started check that has finished. It records the check order as `check_sequence` and uses a private SQLite file beside the state file, named `.monitor-state.json.lock.sqlite` by default.
+The rendered monitor uses the loopback address and `AGENT_RELAY_PORT` unless `AGENT_RELAY_MONITOR_URL` is set. It checks all three endpoints concurrently with a ten-second request timeout and requires successful health and readiness payloads. Concurrent checks each append a log entry. The monitor updates its state file atomically with the result of the most recently started check that has finished. It records the check order as `check_sequence` and uses a private SQLite file beside the state file, named `.monitor-state.json.lock.sqlite` by default.
 
 A SQLite lock prevents overlapping backups and releases automatically if the backup process exits or crashes.
 

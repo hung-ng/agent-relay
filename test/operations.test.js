@@ -9,8 +9,9 @@ import path from "node:path";
 import { createServer } from "../src/server.js";
 import { Store } from "../src/store.js";
 import { DatabaseSync } from "node:sqlite";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import { backupDatabase } from "../scripts/backup-db.mjs";
 import { checkRelay, runMonitor } from "../scripts/monitor-relay.mjs";
 
@@ -696,8 +697,45 @@ test("monitor appends its result when state sequencing is unavailable", async (t
   assert.equal(JSON.parse(await readFile(logFile, "utf8")).status, "ok");
 });
 
-test("monitor rejects a non-file at its generated state lock path", async (t) => {
-  for (const kind of ["symlink", "directory"]) await t.test(kind, async (t) => {
+test("monitor prints and records deeply nested legacy agent metadata", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-depth-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logFile = path.join(root, "monitor.log");
+  const stateFile = path.join(root, "monitor-state.json");
+  const depth = 10_000;
+  const preload = `
+const metadata = '['.repeat(${depth}) + 'null' + ']'.repeat(${depth});
+const agents = '{"agents":[{"id":"probe@test","status":"online","capabilities":["network.probe"],"metadata":' + metadata + '}]}';
+globalThis.fetch = async url => new Response(url.endsWith('/v1/agents') ? agents : '{"ok":true,"service":"agent-relay"}');
+`;
+  const script = fileURLToPath(new URL("../scripts/monitor-relay.mjs", import.meta.url));
+  const child = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script], {
+    cwd: root, encoding: "utf8", timeout: 5000,
+    env: {
+      ...process.env,
+      AGENT_RELAY_TOKEN: "unused",
+      AGENT_RELAY_MONITOR_URL: "http://relay",
+      AGENT_RELAY_MONITOR_AGENT_ID: "probe@test",
+      AGENT_RELAY_MONITOR_CAPABILITY: "network.probe",
+      AGENT_RELAY_MONITOR_LOG: logFile,
+      AGENT_RELAY_MONITOR_STATE: stateFile
+    }
+  });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(JSON.parse(child.stdout).ok, true);
+  for (const [name, text] of [["stdout", child.stdout], ["log", await readFile(logFile, "utf8")], ["state", await readFile(stateFile, "utf8")]]) {
+    assert.doesNotMatch(text.trim(), /\n/, `${name} stays compact`);
+    const record = JSON.parse(text);
+    if (name !== "stdout") assert.equal(record.status, "ok");
+    let metadata = record.agent.metadata;
+    for (let level = 0; level < depth; level++) metadata = metadata[0];
+    assert.equal(metadata, null, name);
+  }
+});
+
+test("monitor rejects aliases and directories at its generated state lock path", async (t) => {
+  for (const kind of ["symlink", "hard link", "directory"]) await t.test(kind, async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-lock-path-"));
     t.after(() => rm(root, { recursive: true, force: true }));
     const logFile = path.join(root, "monitor.log");
@@ -710,6 +748,7 @@ test("monitor rejects a non-file at its generated state lock path", async (t) =>
     await chmod(existing, 0o644);
     const contents = await readFile(existing);
     if (kind === "symlink") await symlink(existing, lockPath);
+    else if (kind === "hard link") await link(existing, lockPath);
     else await mkdir(lockPath);
 
     await assert.rejects(runMonitor(healthyMonitorOptions(logFile, stateFile)), /monitor state lock must be a regular file/);
@@ -719,6 +758,39 @@ test("monitor rejects a non-file at its generated state lock path", async (t) =>
     assert.equal((await stat(existing)).mode & 0o777, 0o644);
     await assert.rejects(access(stateFile), { code: "ENOENT" });
   });
+});
+
+test("overlapping monitor checks append complete large log entries", { timeout: 5000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-monitor-log-overlap-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logFile = path.join(root, "monitor.log");
+  const stateFile = path.join(root, "monitor-state.json");
+  const sharing = Promise.withResolvers();
+  const monitorCount = 8;
+  let started = 0;
+  const records = Array.from({ length: monitorCount }, (_, index) => runMonitor({
+    ...healthyMonitorOptions(logFile, stateFile),
+    async fetchImpl(url) {
+      if (new URL(url).pathname !== "/v1/agents") return Response.json({ ok: true, service: "agent-relay" });
+      started += 1;
+      if (started === monitorCount) sharing.resolve();
+      await sharing.promise;
+      const agent = { id: "probe@test", status: "online", capabilities: ["network.probe"], metadata: { tag: index, details: "x".repeat(880_000) } };
+      return Response.json({ agents: [agent] });
+    }
+  }));
+
+  await Promise.all(records);
+
+  const lines = (await readFile(logFile, "utf8")).trim().split("\n");
+  assert.equal(lines.length, monitorCount);
+  const tags = new Set(lines.map((line) => {
+    const { agent, status } = JSON.parse(line);
+    assert.equal(status, "ok");
+    assert.equal(agent.metadata.details.length, 880_000);
+    return agent.metadata.tag;
+  }));
+  assert.equal(tags.size, monitorCount);
 });
 
 test("monitor can retry a held state lock without blocking its release", { timeout: 2000 }, async (t) => {
