@@ -2,7 +2,7 @@
 import { realpathSync } from "node:fs";
 import process from "node:process";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import timers from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { jsonExceedsDepth } from "./body.js";
 import { defaultWorkerCapabilities } from "./routing.js";
@@ -16,6 +16,7 @@ const RETRYABLE_POLL_TRANSPORT_ERRORS = new Set([
   "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT",
   "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET"
 ]);
+const TASK_POLL_INTERVAL_MS = 500;
 const TASK_ACTION_VALUE_FLAGS = {
   run: ["requested-by", "target-agent", "source-host", "target-host", "workflow", "prompt", "cwd", "max-attempts", "wait-ms"],
   status: ["job-id"],
@@ -188,12 +189,19 @@ async function runTask(action, options) {
     max_attempts: options.max_attempts === undefined ? undefined : Number(options.max_attempts),
     payload
   };
-  const created = await requestJson(`${server}/v1/jobs`, { method: "POST", headers, body });
+  const { job: submitted } = await requestJson(`${server}/v1/jobs`, { method: "POST", headers, body });
   const waitMs = parseWaitMs(options.wait_ms);
-  const waited = waitMs === 0
-    ? { job: created.job, timedOut: false }
-    : await waitForJob(server, created.job.id, { headers, timeoutMs: waitMs, initialJob: created.job });
-  printTaskResult(waited, created.job.id);
+  let waited;
+  try {
+    waited = waitMs === 0
+      ? { job: submitted, timedOut: false }
+      : await waitForJob(server, submitted.id, { headers, timeoutMs: waitMs, initialJob: submitted });
+  } catch (error) {
+    if (!submitted?.id) throw error;
+    printJob(submitted);
+    throw new Error(`job ${submitted.id} was submitted but waiting failed: ${error.message}`, { cause: error });
+  }
+  printTaskResult(waited, submitted.id);
 }
 
 function printTaskResult({ job, timedOut }, jobId) {
@@ -233,13 +241,15 @@ async function waitForJob(server, id, { headers, timeoutMs, initialJob = null })
   const timer = setTimeout(() => controller.abort(), Math.ceil(timeoutMs));
   try {
     while (true) {
+      let pollDelayMs = TASK_POLL_INTERVAL_MS;
       try {
         job = await getJob(server, id, headers, controller.signal);
         if (isTerminal(job.status)) return { job, timedOut: false };
       } catch (error) {
         if (!isRetryablePollError(error)) throw error;
+        pollDelayMs = Math.max(pollDelayMs, error.retryAfterMs ?? 0);
       }
-      await delay(500, undefined, { signal: controller.signal });
+      await timers.setTimeout(Math.min(pollDelayMs, timeoutMs), undefined, { signal: controller.signal });
     }
   } catch (error) {
     if (!controller.signal.aborted) throw error;

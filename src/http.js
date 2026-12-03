@@ -128,6 +128,8 @@ export async function requestJson(
     if (!response.ok) {
       const error = new Error(value?.error ?? `request failed: ${response.status}`);
       error.status = response.status;
+      const retryAfterMs = retryAfterDelayMs(response.headers?.get("Retry-After"));
+      if (retryAfterMs !== undefined) error.retryAfterMs = retryAfterMs;
       throw error;
     }
     return value;
@@ -141,4 +143,30 @@ export async function requestJson(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+function retryAfterDelayMs(header) {
+  let value = header?.trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  if (!/\b\d{2}:\d{2}:\d{2}\b/.test(value)) return undefined;
+
+  const now = Date.now();
+  const obsoleteYear = /-(\d{2})(?= \d{2}:\d{2}:\d{2} GMT$)/.exec(value);
+  let latest;
+  if (obsoleteYear) {
+    // RFC 850 dates use the most recent year that is no more than 50 years ahead.
+    latest = new Date(now);
+    latest.setUTCFullYear(latest.getUTCFullYear() + 50);
+    const century = Math.floor(latest.getUTCFullYear() / 100) * 100;
+    value = value.replace(obsoleteYear[0], `-${century + Number(obsoleteYear[1])}`);
+  }
+
+  const leapSecond = /(\d{2}:\d{2}):60\b/;
+  const extraMs = leapSecond.test(value) ? 1000 : 0;
+  if (extraMs) value = value.replace(leapSecond, "$1:59");
+  const date = new Date(value.endsWith(" GMT") ? value : `${value} GMT`);
+  if (latest && date > latest) date.setUTCFullYear(date.getUTCFullYear() - 100);
+  const delayMs = date.getTime() + extraMs - now;
+  return Number.isFinite(delayMs) ? Math.max(0, delayMs) : undefined;
 }

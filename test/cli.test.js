@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setImmediate as flushTimers } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { main, parseArgs, parseWaitMs } from "../src/cli.js";
@@ -151,6 +152,74 @@ test("task wait continues after temporary relay and transport errors", async (t)
   assert.equal(process.exitCode, previousExitCode);
 });
 
+test("task wait respects Retry-After without retrying too soon", async (t) => {
+  const now = Date.UTC(2026, 0, 1);
+  const nextSecond = new Date(now + 1000).toUTCString();
+  for (const [name, status, header, retryAt] of [
+    ["delay seconds", 429, "1", 1000],
+    ["HTTP date", 503, nextSecond, 1000],
+    ["invalid header", 429, "later", 500],
+    ["zero delay", 429, "0", 500],
+    ["past date", 503, new Date(now - 1000).toUTCString(), 500]
+  ]) await t.test(name, async (t) => {
+    const previousExitCode = process.exitCode;
+    t.after(() => { process.exitCode = previousExitCode; });
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+    const output = t.mock.method(console, "log", () => {});
+    const completed = { id: "job", status: "completed" };
+    const attempts = [];
+    t.mock.method(globalThis, "fetch", async () => {
+      attempts.push(Date.now() - now);
+      return Date.now() < now + retryAt
+        ? Response.json({ error: "temporarily unavailable" }, { status, headers: { "Retry-After": header } })
+        : Response.json({ job: completed });
+    });
+
+    const waiting = main(["task", "wait", "--server", "http://relay", "--job-id", "job", "--wait-ms", "2000"]);
+    await flushTimers();
+    t.mock.timers.tick(retryAt - 1);
+    await flushTimers();
+    const attemptsBeforeRetry = attempts.slice();
+    t.mock.timers.tick(1);
+    await flushTimers();
+    t.mock.timers.tick(2000 - retryAt);
+    await waiting;
+
+    assert.deepEqual(attemptsBeforeRetry, [0]);
+    assert.deepEqual(attempts, [0, retryAt]);
+    assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), completed);
+    assert.equal(process.exitCode, previousExitCode);
+  });
+});
+
+test("task wait stops at its deadline when Retry-After runs longer", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const output = t.mock.method(console, "log", () => {});
+  const running = { id: "job", status: "running" };
+  let attempts = 0;
+  const fetch = t.mock.method(globalThis, "fetch", async () => attempts++ === 0
+    ? Response.json({ job: running })
+    : Response.json({ error: "temporarily unavailable" }, {
+      status: 503, headers: { "Retry-After": "999999999999999999999999999999" }
+    })
+  );
+
+  const waiting = main(["task", "wait", "--server", "http://relay", "--job-id", "job", "--wait-ms", "1500"]);
+  await flushTimers();
+  t.mock.timers.tick(500);
+  await flushTimers();
+  t.mock.timers.tick(999);
+  await flushTimers();
+  t.mock.timers.tick(1);
+  await waiting;
+
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), running);
+  assert.equal(process.exitCode, 3);
+});
+
 test("task wait prints the last status when transient failures outlast the deadline", async (t) => {
   const previousExitCode = process.exitCode;
   t.after(() => { process.exitCode = previousExitCode; });
@@ -173,10 +242,14 @@ test("task wait prints the last status when transient failures outlast the deadl
 
 test("permanent job status errors and single-shot requests do not retry", async (t) => {
   const wait = ["wait", "--wait-ms", "1000"];
-  const unavailable = () => Response.json({ error: "temporary relay failure" }, { status: 503 });
+  const unavailable = () => Response.json({ error: "temporary relay failure" }, {
+    status: 503, headers: { "Retry-After": "1" }
+  });
   const cases = [
     ["missing job", wait, () => Response.json({ error: "job not found" }, { status: 404 }), /job not found/],
-    ["unauthorized", wait, () => Response.json({ error: "unauthorized" }, { status: 401 }), /unauthorized/],
+    ["unauthorized", wait, () => Response.json({ error: "unauthorized" }, {
+      status: 401, headers: { "Retry-After": "1" }
+    }), /unauthorized/],
     ["invalid JSON", wait, () => new Response("not JSON"), /response is not valid JSON/],
     ["invalid job", wait, () => Response.json({ job: { id: "job" } }), /invalid job status/],
     ["unexpected error", wait, () => { throw new TypeError("unexpected error"); }, /unexpected error/],
@@ -300,4 +373,26 @@ test("inline arguments preserve equals signs in prompts and URLs", () => {
     prompt: "check x=y=z",
     server: "https://relay/?a=b=c"
   });
+});
+
+test("task submission prints the durable job receipt when polling fails", async (t) => {
+  const previousExitCode = process.exitCode;
+  t.after(() => { process.exitCode = previousExitCode; });
+  const output = t.mock.method(console, "log", () => {});
+  const diagnostics = t.mock.method(console, "error", () => {});
+  const submitted = { id: "created-by-relay", status: "queued" };
+  const fetch = t.mock.method(globalThis, "fetch", async (_url, { method }) => {
+    return method === "POST" ? Response.json({ job: submitted }, { status: 201 })
+      : Response.json({ error: "status route unavailable" }, { status: 404 });
+  });
+
+  await main(["task", "--server", "http://relay", "--target-agent", "worker", "--prompt", "inspect"]);
+
+  assert.deepEqual(fetch.mock.calls.map(({ arguments: [url, { method }] }) => [method, url]), [
+    ["POST", "http://relay/v1/jobs"], ["GET", "http://relay/v1/jobs/created-by-relay"]
+  ]);
+  assert.equal(process.exitCode, 1);
+  assert.equal(output.mock.callCount(), 1);
+  assert.deepEqual(JSON.parse(output.mock.calls[0].arguments[0]), submitted);
+  assert.match(diagnostics.mock.calls[0].arguments[0], /created-by-relay.*status route unavailable/);
 });

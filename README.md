@@ -160,7 +160,7 @@ node src/cli.js task wait --server https://mini.example.ts.net --job-id JOB_ID -
 node src/cli.js task cancel --server https://mini.example.ts.net --job-id JOB_ID --requested-by operator@mini
 ```
 
-`--wait-ms` limits status polling, including requests already in progress. The CLI retries temporary relay and connection errors within that time. If the deadline expires, the CLI exits with code 3 and prints the last job status it received, if any. `task wait --wait-ms 0` makes a single status request.
+`--wait-ms` limits status polling, including requests already in progress. The CLI retries temporary relay and connection errors within that time and honors `Retry-After` on retryable HTTP responses. If the deadline expires, the CLI exits with code 3 and prints the last job status it received, if any. If polling fails after a successful submission, the CLI exits with code 1 and prints the submission receipt so the job ID is available. `task wait --wait-ms 0` makes a single status request.
 
 Cancellation changes the durable job state and sends an event to the target worker. Current workers abort the running task when they receive that event or observe the cancelled state during a heartbeat. On macOS and Linux, cancellation, task timeout, and worker shutdown terminate the subprocess group, escalating to `SIGKILL` after five seconds if it has not exited. Probe cancellation closes its active connection and skips remaining checks.
 
@@ -263,7 +263,7 @@ The server can also run a daily SQLite backup and a minute-by-minute monitor. Re
 
 The monitor checks all three endpoints concurrently with a ten-second request timeout and requires successful health and readiness payloads. It replaces its state file atomically. A SQLite lock prevents overlapping backups and releases automatically if the backup process exits or crashes.
 
-Backup recovery removes abandoned snapshot partials under the SQLite lock. Retention always keeps the snapshot just verified, including when the system clock moves backward. Cleanup and retention preserve the source database through symlinks and hard links. A backup destination that points to the source is rejected. Only backup scripts using the SQLite lock participate in writer exclusion; older PID-file-only scripts do not coordinate with current writers.
+Backup recovery removes abandoned snapshot partials and their SQLite rollback journals under the SQLite lock. Retention always keeps the snapshot just verified, including when the system clock moves backward. Cleanup and retention preserve the source database through symlinks and hard links. A backup destination that points to the source is rejected. Only backup scripts using the SQLite lock participate in writer exclusion; older PID-file-only scripts do not coordinate with current writers.
 
 The backup flushes the verified snapshot before pruning older copies. On macOS and Linux it also flushes the backup directory after publishing the new file.
 

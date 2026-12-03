@@ -57,3 +57,26 @@ test("requestJson rejects malformed success responses and preserves HTTP errors"
     fetchImpl: async () => ({ ok: false, status: 502, json })
   }), (error) => error.status === 502);
 });
+
+test("requestJson preserves delay seconds and HTTP dates on HTTP errors", async (t) => {
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  for (const [header, expected] of [
+    ["3", 3000],
+    ["Thu, 01 Jan 2026 00:00:03 GMT", 3000],
+    ["Thursday, 01-Jan-26 00:00:03 GMT", 3000],
+    ["Thu Jan  1 00:00:03 2026", 3000],
+    ["Saturday, 01-Jan-50 00:00:00 GMT", Date.UTC(2050, 0, 1) - now],
+    ["Friday, 01-Jan-77 00:00:00 GMT", 0],
+    ["Thu, 31 Dec 2026 23:59:60 GMT", Date.UTC(2027, 0, 1) - now]
+  ]) {
+    await assert.rejects(requestJson("http://relay/v1/jobs/job", {
+      fetchImpl: async () => Response.json({ error: "try again" }, { status: 503, headers: { "Retry-After": header } })
+    }), (error) => {
+      assert.equal(error.message, "try again");
+      assert.equal(error.status, 503);
+      assert.equal(error.retryAfterMs, expected);
+      return true;
+    });
+  }
+});

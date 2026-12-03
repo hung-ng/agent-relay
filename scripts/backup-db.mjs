@@ -6,6 +6,7 @@ import { chmod, lstat, mkdir, open, readdir, rename, stat, unlink, writeFile } f
 
 const BACKUP_FILENAME = /^agent-relay-\d{8}T\d{9}Z\.db$/;
 const PARTIAL_SUFFIX = ".partial";
+const ROLLBACK_JOURNAL_SUFFIX = "-journal";
 
 export async function backupDatabase({
   dbPath = process.env.AGENT_RELAY_DB ?? path.resolve("data/agent-relay.db"),
@@ -68,7 +69,9 @@ async function findBackupPaths(backupDir, timestamp, sourceIdentity) {
     const entry = await statIfExists(lstat, backupPath);
     const destination = entry?.isSymbolicLink() ? await statIfExists(stat, backupPath) : entry;
     if (destination && sameFile(destination, sourceIdentity)) throw new Error("backup destination must differ from the source database");
-    if (!entry && !(await statIfExists(lstat, partialPath))) return { backupPath, partialPath };
+    if (entry || await statIfExists(lstat, partialPath)) continue;
+    if (await statIfExists(lstat, `${partialPath}${ROLLBACK_JOURNAL_SUFFIX}`)) continue;
+    return { backupPath, partialPath };
   }
 }
 
@@ -122,11 +125,18 @@ function sameFile(left, right) {
 
 async function cleanPartialBackups(backupDir, dbPath, sourceIdentity) {
   for (const entry of await readdir(backupDir, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith(PARTIAL_SUFFIX)) continue;
-    if (!BACKUP_FILENAME.test(entry.name.slice(0, -PARTIAL_SUFFIX.length))) continue;
+    if (!entry.isFile()) continue;
+    const isJournal = entry.name.endsWith(ROLLBACK_JOURNAL_SUFFIX);
+    const partialName = isJournal ? entry.name.slice(0, -ROLLBACK_JOURNAL_SUFFIX.length) : entry.name;
+    if (!partialName.endsWith(PARTIAL_SUFFIX)) continue;
+    if (!BACKUP_FILENAME.test(partialName.slice(0, -PARTIAL_SUFFIX.length))) continue;
     const filename = path.join(backupDir, entry.name);
     const candidate = await stat(filename, { bigint: true });
     if (sameFile(candidate, sourceIdentity)) continue;
+    if (isJournal) {
+      const partial = await statIfExists(stat, path.join(backupDir, partialName));
+      if (partial && sameFile(partial, sourceIdentity)) continue;
+    }
     await readSourceIdentity(dbPath, sourceIdentity);
     await unlink(filename);
   }

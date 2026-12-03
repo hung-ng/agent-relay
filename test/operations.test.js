@@ -343,6 +343,32 @@ test("a backup cleans partial snapshots from repeated crashes and preserves unre
   assert.equal((await stat(backupDir)).mode & 0o777, 0o700);
 });
 
+test("a backup cleans abandoned partial snapshot journals", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-journals-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  new Store(dbPath).close();
+  await mkdir(backupDir);
+  const abandoned = [
+    "agent-relay-20261020T120000000Z.db.partial",
+    "agent-relay-20261020T120000000Z.db.partial-journal",
+    "agent-relay-20261021T120000000Z.db.partial-journal"
+  ];
+  const unrelated = [
+    "agent-relay-20261020T120000000Z.db-journal",
+    "agent-relay-20261020T120000000Z.db.partial-journal.keep",
+    "agent-relay-manual.db.partial-journal"
+  ];
+  for (const name of [...abandoned, ...unrelated]) await writeFile(path.join(backupDir, name), name);
+
+  const result = await backupDatabase({ dbPath, backupDir, clock: () => new Date("2026-10-22T12:00:00.000Z") });
+
+  assert.equal(result.integrity, "ok");
+  for (const name of abandoned) await assert.rejects(access(path.join(backupDir, name)), { code: "ENOENT" });
+  for (const name of unrelated) assert.equal(await readFile(path.join(backupDir, name), "utf8"), name);
+});
+
 test("retention preserves the fresh backup when the clock moves backward", async (t) => {
   for (const retention of [1, 2]) await t.test(`retention ${retention}`, async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-rollback-"));
@@ -395,6 +421,30 @@ test("partial cleanup preserves the source database through file aliases", async
   });
 });
 
+test("partial cleanup preserves the live source's rollback journal through an alias", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-source-journal-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const backupDir = path.join(root, "backups");
+  await mkdir(backupDir);
+  const actual = path.join(backupDir, "agent-relay-20261020T120000000Z.db.partial");
+  const dbPath = path.join(root, "source.db");
+  const journalPath = `${actual}-journal`;
+  const source = new DatabaseSync(actual);
+  try {
+    source.exec("PRAGMA journal_mode = DELETE; CREATE TABLE samples(value); INSERT INTO samples VALUES (42)");
+    await symlink(actual, dbPath);
+    source.exec("BEGIN IMMEDIATE; UPDATE samples SET value = 43");
+    const originalJournal = await readFile(journalPath);
+
+    const result = await backupDatabase({ dbPath, backupDir, clock: () => new Date("2026-10-22T12:00:00.000Z") });
+
+    assert.deepEqual(await readFile(journalPath), originalJournal);
+    const snapshot = new DatabaseSync(result.path, { readOnly: true });
+    try { assert.equal(snapshot.prepare("SELECT value FROM samples").get().value, 42); }
+    finally { snapshot.close(); }
+  } finally { source.close(); }
+});
+
 test("retention preserves backup-shaped source databases through aliases", async (t) => {
   for (const kind of ["direct", "symlink", "hard link"]) await t.test(kind, async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-source-retention-"));
@@ -429,6 +479,24 @@ test("a backup destination cannot replace the source database", async (t) => {
   await assert.rejects(backupDatabase({ dbPath, backupDir: root, clock: () => new Date("2026-10-23T12:00:00.000Z") }), /destination.*source/);
   assert.deepEqual(await readFile(dbPath), original);
   assert.equal((await stat(dbPath)).ino, identity.ino);
+});
+
+test("a backup cannot use the source database as its rollback journal", async (t) => {
+  const backupDir = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-journal-collision-"));
+  t.after(() => rm(backupDir, { recursive: true, force: true }));
+  const dbPath = path.join(backupDir, "agent-relay-20261023T120000000Z.db.partial-journal");
+  const source = new DatabaseSync(dbPath);
+  source.exec("CREATE TABLE samples(value); INSERT INTO samples VALUES (42)");
+  source.close();
+  const original = await readFile(dbPath);
+
+  const result = await backupDatabase({ dbPath, backupDir, clock: () => new Date("2026-10-23T12:00:00.000Z") });
+
+  assert.equal(path.basename(result.path), "agent-relay-20261023T120000001Z.db");
+  assert.deepEqual(await readFile(dbPath), original);
+  const snapshot = new DatabaseSync(result.path, { readOnly: true });
+  try { assert.equal(snapshot.prepare("SELECT value FROM samples").get().value, 42); }
+  finally { snapshot.close(); }
 });
 
 test("monitor checks relay health and the expected online capability", async () => {
