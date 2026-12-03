@@ -1,13 +1,17 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { chmod, lstat, mkdir, open, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { preparePrivateLockFile } from "../src/files.js";
 
+const execFileAsync = promisify(execFile);
 const BACKUP_FILENAME = /^agent-relay-\d{8}T\d{9}Z\.db$/;
 const PARTIAL_SUFFIX = ".partial";
 const ROLLBACK_JOURNAL_SUFFIX = "-journal";
+const HARD_LINKED_WAL_ERROR = "cannot back up a WAL database with multiple hard links";
 
 export async function backupDatabase({
   dbPath = process.env.AGENT_RELAY_DB ?? path.resolve("data/agent-relay.db"),
@@ -25,12 +29,12 @@ export async function backupDatabase({
   let ownedPartialPath;
   try {
     release = acquireMutex(path.join(backupDir, ".backup-lock.sqlite"));
-    const currentSource = await readSourceIdentity(dbPath, sourceIdentity);
+    const currentSource = await checkSourceForBackup(dbPath, sourceIdentity);
     source = new DatabaseSync(dbPath, { readOnly: true });
     source.exec("PRAGMA busy_timeout = 5000;");
+    // The source can enter WAL mode between the header read and SQLite opening it.
     if (currentSource.nlink > 1n && source.prepare("PRAGMA journal_mode").get().journal_mode === "wal") {
-      // SQLite can miss committed WAL rows when the same database has multiple hard-link paths.
-      throw new Error("cannot back up a WAL database with multiple hard links");
+      throw new Error(HARD_LINKED_WAL_ERROR);
     }
     if (source.prepare("PRAGMA page_count").get().page_count === 0) {
       throw new Error("source database file is empty");
@@ -48,7 +52,8 @@ export async function backupDatabase({
     if (integrity !== "ok") throw new Error(`backup integrity check failed: ${integrity}`);
     await chmod(partialPath, 0o600);
     await syncPath(partialPath, "r+");
-    await readSourceIdentity(dbPath, sourceIdentity);
+    // A writer could change journal mode after the source was opened.
+    await checkSourceForBackup(dbPath, sourceIdentity);
     await rename(partialPath, backupPath);
     ownedPartialPath = null;
     if (process.platform === "darwin" || process.platform === "linux") await syncPath(backupDir, "r");
@@ -106,6 +111,44 @@ async function readSourceIdentity(filename, expected) {
   if (expected && !sameFile(identity, expected)) throw new Error("source database was replaced during backup");
   if (identity.size === 0n) throw new Error("source database file is empty");
   return identity;
+}
+
+async function checkSourceForBackup(filename, expected) {
+  const identity = await readSourceIdentity(filename, expected);
+  if (identity.nlink <= 1n) return identity;
+  await rejectHardLinkedWal(filename, identity);
+  return readSourceIdentity(filename, expected);
+}
+
+async function rejectHardLinkedWal(filename, identity) {
+  const sourcePath = filename instanceof URL ? fileURLToPath(filename) : filename;
+  const encodedPath = Buffer.from(sourcePath).toString("base64");
+  // Closing a raw descriptor in this process could drop locks held by an open SQLite connection.
+  const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "--eval", `
+    import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+    const fd = openSync(Buffer.from(process.argv[1], "base64"), "r");
+    try {
+      const { dev, ino } = fstatSync(fd, { bigint: true });
+      const header = Buffer.alloc(20);
+      const bytesRead = readSync(fd, header, 0, header.length, 0);
+      process.stdout.write(JSON.stringify({
+        dev: dev.toString(),
+        ino: ino.toString(),
+        header: header.subarray(0, bytesRead).toString("hex")
+      }));
+    } finally {
+      closeSync(fd);
+    }
+  `, "--", encodedPath]);
+  const { dev, ino, header } = JSON.parse(stdout);
+  if (!sameFile({ dev: BigInt(dev), ino: BigInt(ino) }, identity)) {
+    throw new Error("source database was replaced during backup");
+  }
+  const bytes = Buffer.from(header, "hex");
+  // Header offsets 18 and 19 hold the SQLite file-format write and read versions.
+  if (bytes.toString("utf8", 0, 16) === "SQLite format 3\0" && (bytes[18] === 2 || bytes[19] === 2)) {
+    throw new Error(HARD_LINKED_WAL_ERROR);
+  }
 }
 
 function acquireMutex(filename) {

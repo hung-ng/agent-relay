@@ -11,7 +11,7 @@ import { Store } from "../src/store.js";
 import { DatabaseSync } from "node:sqlite";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { backupDatabase } from "../scripts/backup-db.mjs";
 import { checkRelay, runMonitor } from "../scripts/monitor-relay.mjs";
 
@@ -126,10 +126,73 @@ test("a backup reads committed WAL rows through the source path or a symlink and
     assert.ifError(child.error);
     assert.equal(child.status, 1, child.stdout || child.stderr);
     assert.match(child.stderr, /cannot back up a WAL database with multiple hard links/);
+    for (const source of [pathToFileURL(hardPath), Buffer.from(hardPath)]) {
+      await assert.rejects(backupDatabase({ dbPath: source, backupDir, retention: 1 }),
+        /cannot back up a WAL database with multiple hard links/);
+    }
     assert.deepEqual((await readdir(backupDir)).sort(), previousFiles);
     assert.deepEqual(await readFile(latest), previous);
+    await assert.rejects(access(`${hardPath}-wal`), { code: "ENOENT" });
+    await assert.rejects(access(`${hardPath}-shm`), { code: "ENOENT" });
     assert.deepEqual(live.listAgents().map(({ id }) => id), ["checkpointed", "only-in-wal"]);
   } finally { live.close(); }
+});
+
+test("a backup rejects a hard-linked source that switches to WAL during backup", async (t) => {
+  for (const stage of ["before opening source", "before copying source"]) await t.test(stage, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-wal-transition-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const dbPath = path.join(root, "relay.db");
+    const hardPath = path.join(root, "hard.db");
+    const backupDir = path.join(root, "backups");
+    const database = new DatabaseSync(dbPath);
+    try { database.exec("CREATE TABLE samples(value); INSERT INTO samples VALUES ('checkpointed')"); }
+    finally { database.close(); }
+    const previous = await backupDatabase({
+      dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z")
+    });
+    await link(dbPath, hardPath);
+
+    const switchToWal = async () => {
+      const writer = spawnSync(process.execPath, ["--input-type=module", "-e", `
+        import { DatabaseSync } from "node:sqlite";
+        const database = new DatabaseSync(process.argv[1]);
+        database.exec("PRAGMA journal_mode = WAL; INSERT INTO samples VALUES ('only-in-wal')");
+        // Leave the committed row in the WAL by exiting without closing the connection.
+        process.exit(0);
+      `, dbPath], { encoding: "utf8", timeout: 2000 });
+      assert.ifError(writer.error);
+      assert.equal(writer.status, 0, writer.stderr);
+      assert.ok((await stat(`${dbPath}-wal`)).size > 0);
+    };
+    let changeMode;
+    if (stage === "before opening source") {
+      const originalStat = fs.stat;
+      let sourceStats = 0;
+      changeMode = t.mock.method(fs, "stat", async (filename, ...options) => {
+        // The third stat revalidates the source after reading its header.
+        if (filename === hardPath && ++sourceStats === 3) await switchToWal();
+        return originalStat(filename, ...options);
+      });
+    } else {
+      const originalWrite = fs.writeFile;
+      changeMode = t.mock.method(fs, "writeFile", async (filename, ...options) => {
+        if (typeof filename === "string" && filename.endsWith(".db.partial")) await switchToWal();
+        return originalWrite(filename, ...options);
+      });
+    }
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(backupDatabase({
+        dbPath: hardPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+      }), /cannot back up a WAL database with multiple hard links/);
+      assert.deepEqual((await readdir(backupDir)).filter((name) => /\.db(?:\.partial)?$/.test(name)),
+        [path.basename(previous.path)]);
+    } finally {
+      changeMode.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
 });
 
 test("backup keeps the previous snapshot if the new snapshot cannot be flushed", async (t) => {

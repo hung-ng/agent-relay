@@ -702,30 +702,35 @@ test("a worker recovers from a reply ID collision and a lost reply receipt", asy
   assert.deepEqual(app.store.getMessages("operator"), [reply]);
   assert.deepEqual(app.store.getMessage(collision.id), collision);
   assert.equal(executions, 1);
-  assert.equal(posts, 3);
+  assert.equal(posts, 2);
   assert.equal(worker.messageReplies.size, 0);
 });
 
 test("a worker checks which request owns an existing reply on the same route", async (t) => {
   const cases = [
-    { name: "unrelated reply", payload: { body: "old result" }, reuse: false },
-    { name: "reply to a different request", payload: { body: "result", in_reply_to: "another-request" }, reuse: false },
-    { name: "linked reply from a prior run", payload: { body: "old result", in_reply_to: "request" }, reuse: true },
-    { name: "matching legacy reply", payload: { body: "result", result: { stdout: "result" } }, reuse: true }
+    { name: "unrelated reply", payload: { body: "old result" }, reuse: false, executions: 1 },
+    { name: "reply to a different request", payload: { body: "result", in_reply_to: "another-request" }, reuse: false, executions: 1 },
+    { name: "linked reply in another conversation", payload: { body: "result", in_reply_to: "request" },
+      conversationId: "other", reuse: false, executions: 1 },
+    { name: "linked reply from a prior run", payload: { body: "old result", in_reply_to: "request" }, reuse: true, executions: 0 },
+    { name: "matching legacy reply", payload: { body: "result", result: { stdout: "result" } }, reuse: true, executions: 1 }
   ];
-  for (const { name, payload, reuse } of cases) await t.test(name, async (t) => {
+  for (const { name, payload, conversationId, reuse, executions } of cases) await t.test(name, async (t) => {
     const app = createServer({ dbPath: ":memory:", token: "" });
     const worker = new Worker({
       serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", logger: { log() {} }
     });
     t.after(async () => { await worker.stop(); app.close(); });
     mockTransport(t, app);
-    worker.runAgentTask = async () => ({ stdout: "result" });
-    const existing = app.store.createMessage({ id: "reply:request", sender: "worker", recipient: "operator", type: "reply", payload });
+    const execute = t.mock.method(worker, "runAgentTask", async () => ({ stdout: "result" }));
+    const existing = app.store.createMessage({
+      id: "reply:request", sender: "worker", recipient: "operator", type: "reply", conversationId, payload
+    });
     const request = app.store.createMessage({ id: "request", sender: "operator", recipient: "worker", type: "request", payload: { body: "work" } });
 
     await worker.handleMessage(request);
 
+    assert.equal(execute.mock.callCount(), executions);
     assert.equal(app.store.getMessage(request.id).status, "acknowledged");
     const replies = app.store.getMessages("operator");
     assert.equal(replies.length, reuse ? 1 : 2);
@@ -737,6 +742,49 @@ test("a worker checks which request owns an existing reply on the same route", a
       assert.equal(alternate.payload.body, "result");
     }
   });
+});
+
+test("a restarted worker acknowledges a durable reply without rerunning the request", async (t) => {
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const options = { serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", logger: { log() {} } };
+  const worker = new Worker(options);
+  const restarted = new Worker(options);
+  t.after(async () => { await worker.stop(); await restarted.stop(); app.close(); });
+  const requests = mockTransport(t, app);
+  const relayFetch = globalThis.fetch;
+  const route = "/v1/messages/restart-review";
+  let dropAck = true;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (dropAck && new URL(url).pathname === `${route}/ack`) {
+      dropAck = false;
+      throw new TypeError("connection lost before acknowledgement");
+    }
+    return relayFetch(url, options);
+  });
+  t.mock.method(worker, "runAgentTask", async () => ({ stdout: "review result" }));
+  const execute = t.mock.method(restarted, "runAgentTask", async () => ({ stdout: "duplicate result" }));
+  const collision = app.store.createMessage({ id: "reply:restart-review", sender: "operator", recipient: "other" });
+  const request = app.store.createMessage({
+    id: "restart-review", sender: "operator", recipient: "worker", type: "request",
+    conversationId: "reviews", payload: { body: "review this" }
+  });
+
+  await assert.rejects(worker.handleMessage(request), /connection lost before acknowledgement/);
+  await worker.stop();
+  assert.equal(app.store.getMessage(request.id).status, "delivered");
+  const [reply] = app.store.getMessages("operator");
+  assert.match(reply.id, /^reply-sha256:[a-f0-9]{64}$/);
+  assert.equal(reply.payload.body, "review result");
+
+  await restarted.start();
+  await restarted.replayPending();
+  await restarted.drainPromise;
+
+  assert.equal(execute.mock.callCount(), 0);
+  assert.equal(app.store.getMessage(request.id).status, "acknowledged");
+  assert.deepEqual(app.store.getMessages("operator"), [reply]);
+  assert.deepEqual(app.store.getMessage(collision.id), collision);
+  assert.equal(requests.filter(({ path }) => path === "/v1/messages").length, 2);
 });
 
 test("a worker can use deeply nested legacy message JSON as the prompt", async (t) => {

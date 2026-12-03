@@ -5,6 +5,7 @@ import {
   MAX_ENCODED_ID_LENGTH,
   MAX_ENCODED_REPLY_ID_LENGTH,
   normalizeRecordId,
+  replyIdForMessage,
   validateAgentId,
   validateIdentifier,
   validateRecordId
@@ -322,6 +323,18 @@ export class Store {
     validateRecordId(id, "message id", MAX_ENCODED_REPLY_ID_LENGTH);
     const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id);
     return row ? this.#message(row) : null;
+  }
+
+  hasStoredReply(message) {
+    if (!messageTypeExpectsReply(message.type)) return false;
+    const replies = this.db.prepare(`
+      SELECT payload FROM messages
+      WHERE id IN (?, ?) AND type = 'reply'
+        AND sender = ? AND recipient = ? AND conversation_id IS ?
+        AND ${readableTextSql("payload")}
+    `).all(replyIdForMessage(message.id), replyIdForMessage(message.id, { alternate: true }),
+      message.recipient, message.sender, message.conversation_id);
+    return replies.some(({ payload }) => tryParseJson(payload)?.in_reply_to === message.id);
   }
 
   getMessages(recipient, limit = 50) {

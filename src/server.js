@@ -143,9 +143,12 @@ export function createServer({
         const message = messageAction[2] === "ack"
           ? store.acknowledgeMessageBy(id, actor)
           : store.markMessageDeliveredBy(id, actor, { replyableOnly: url.searchParams.get("replyable_only") === "1" });
-        return message
-          ? sendJson(response, 200, { message })
-          : sendJson(response, 403, { error: "agent is not the message recipient" });
+        if (!message) return sendJson(response, 403, { error: "agent is not the message recipient" });
+        const delivery = { message };
+        if (messageAction[2] === "deliver" && url.searchParams.get("include_reply_status") === "1") {
+          delivery.reply_stored = message.status === "delivered" && store.hasStoredReply(message);
+        }
+        return sendJson(response, 200, delivery);
       }
       if (url.pathname === "/v1/jobs" && request.method === "POST") {
         const body = await readJsonBody(request);

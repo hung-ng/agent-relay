@@ -374,8 +374,8 @@ export class Worker {
     this.activeMessages.add(id);
     try {
       const route = `/v1/messages/${encodeURIComponent(id)}`;
-      const replyableOnly = this.repliesToMessages ? "?replyable_only=1" : "";
-      const delivery = await this.request(`${route}/deliver${replyableOnly}`, { method: "POST" });
+      const deliveryOptions = this.repliesToMessages ? "?replyable_only=1&include_reply_status=1" : "";
+      const delivery = await this.request(`${route}/deliver${deliveryOptions}`, { method: "POST" });
       const message = delivery?.message;
       if (!message || message.id !== id || message.recipient !== this.agentId) {
         throw new Error("delivery did not return the requested message");
@@ -390,7 +390,7 @@ export class Worker {
       }
       const body = formatMessageBody(message.payload);
       this.logger.log(`[${this.agentId}] message from ${message.sender}: ${body}`);
-      if (this.repliesToMessages && messageTypeExpectsReply(message.type)) {
+      if (this.repliesToMessages && messageTypeExpectsReply(message.type) && delivery.reply_stored !== true) {
         validateAgentId(message.sender, "message reply address");
         let reply = this.messageReplies.get(id);
         if (!reply) {
