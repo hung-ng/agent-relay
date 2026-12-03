@@ -364,7 +364,48 @@ test("scheduled heartbeats keep a running claim alive during slow reconciliation
   assert.deepEqual(requests.filter(({ path }) => path.endsWith("/heartbeat")).map(({ time }) => time - start),
     [20_000, 35_000, 50_000, 65_000, 80_000, 95_000, 110_000, 125_000, 140_000, 155_000, 170_000, 185_000]);
   assert.deepEqual(requests.filter(({ path }) => path === "/v1/jobs/slow").map(({ time }) => time - start),
-    [20_000, 80_000, 140_000]);
+    [20_000, 50_000, 80_000, 110_000, 140_000, 170_000]);
+});
+
+test("scheduled pending replay keeps running while an active job status read stalls", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: Date.UTC(2026, 9, 23) });
+  const app = createServer({ dbPath: ":memory:", token: "" });
+  const worker = new Worker({
+    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+    logger: { error() {} }
+  });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(async () => { release.resolve(); await worker.stop(); app.close(); });
+  const requests = mockTransport(t, app, (route) => route === "/v1/jobs/slow" ? Infinity : 0);
+  worker.runAgentTask = async ({ prompt }) => {
+    if (prompt === "slow") {
+      started.resolve();
+      await release.promise;
+    }
+    return { stdout: prompt };
+  };
+
+  await worker.start();
+  await nextTurn();
+  await jsonRequest(app, "POST", "/v1/jobs", {
+    id: "slow", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: "slow" }
+  });
+  await started.promise;
+  await advanceTime(t, 15_000);
+  assert.equal(requests.filter(({ path }) => path === "/v1/jobs/slow").length, 1);
+  release.resolve();
+  await worker.drainPromise;
+
+  const missed = app.store.createJob({
+    id: "missed", kind: "agent.task", requestedBy: "operator", targetAgent: "worker", payload: { prompt: "missed" }
+  });
+  await advanceTime(t, 15_000);
+  await worker.drainPromise;
+
+  assert.equal(app.store.getJob(missed.id).status, "completed");
+  assert.equal(requests.filter(({ path }) => path === "/v1/jobs/slow").length, 1);
+  assert.equal(requests.filter(({ path }) => path === "/v1/pending").length, 3);
 });
 
 test("a heartbeat lost before arrival cannot expire a healthy running claim", async (t) => {
@@ -484,7 +525,8 @@ test("failed job status reads still replay cached replies and pending work", asy
 
   const reconciliation = worker.reconcileWork();
   const cacheCleanup = worker.reconcileCachedJobOutcomes();
-  assert.equal(worker.reconcileWork(), reconciliation);
+  const activeCheck = worker.reconcileActiveJobs();
+  assert.equal(worker.reconcileActiveJobs(), activeCheck);
   assert.equal(worker.reconcileCachedJobOutcomes(), cacheCleanup);
   await Promise.all([
     assert.rejects(reconciliation, /job status unavailable/),

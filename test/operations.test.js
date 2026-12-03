@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { renameSync, truncateSync } from "node:fs";
+import { renameSync, symlinkSync, truncateSync } from "node:fs";
 import fs from "node:fs/promises";
-import { access, chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -298,8 +298,9 @@ test("backup keeps the previous snapshot if the new snapshot cannot be flushed",
       const store = new Store(dbPath);
       store.registerAgent({ id: "new-worker", hostId: "host" });
       store.close();
-      const partial = path.join(backupDir, "agent-relay-20261021T120000000Z.db.partial");
-      const failedPath = target === "snapshot file" ? partial : backupDir;
+      const destination = await realpath(backupDir);
+      const partial = path.join(destination, "agent-relay-20261021T120000000Z.db.partial");
+      const failedPath = target === "snapshot file" ? partial : destination;
       const open = fs.open;
       const openBackup = t.mock.method(fs, "open", async (filename, ...options) => {
         const handle = await open(filename, ...options);
@@ -464,6 +465,50 @@ test("retention preserves a source restored from an older backup during publish"
     syncBuiltinESMExports();
   }
   assert.equal((await stat(dbPath)).ino, (await stat(previous.path)).ino);
+});
+
+test("backup preserves both directories when its destination is retargeted during copying", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-retarget-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "relay.db");
+  const backupDir = path.join(root, "backups");
+  const originalDir = path.join(root, "first-volume");
+  const otherDir = path.join(root, "second-volume");
+  await mkdir(originalDir);
+  await mkdir(otherDir);
+  await symlink(originalDir, backupDir);
+  const partialName = "agent-relay-20261021T120000000Z.db.partial";
+  const foreignPartial = path.join(otherDir, partialName);
+  for (const [filename, value] of [[dbPath, 42], [foreignPartial, 99]]) {
+    const database = new DatabaseSync(filename);
+    try {
+      database.exec("CREATE TABLE samples(value)");
+      database.prepare("INSERT INTO samples VALUES (?)").run(value);
+    } finally { database.close(); }
+  }
+  const previous = await backupDatabase({ dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z") });
+  const previousName = path.basename(previous.path);
+  const previousContents = await readFile(previous.path);
+  const foreignContents = await readFile(foreignPartial);
+  const originalExec = DatabaseSync.prototype.exec;
+  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    const result = originalExec.call(this, sql);
+    if (sql.startsWith("VACUUM INTO ")) {
+      const nextLink = `${backupDir}.next`;
+      symlinkSync(otherDir, nextLink);
+      renameSync(nextLink, backupDir);
+    }
+    return result;
+  });
+
+  await assert.rejects(backupDatabase({
+    dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+  }), /backup directory was replaced during backup/);
+
+  assert.deepEqual(await readdir(otherDir), [partialName]);
+  assert.deepEqual(await readFile(foreignPartial), foreignContents);
+  assert.deepEqual(await readFile(path.join(originalDir, previousName)), previousContents);
+  assert.deepEqual((await readdir(originalDir)).sort(), [".backup-lock.sqlite", previousName]);
 });
 
 test("recovers a backup lock left by a dead process", async () => {

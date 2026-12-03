@@ -630,6 +630,58 @@ test("pending work can exclude jobs outside the registered capabilities", (t) =>
   ]);
 });
 
+test("pending job pages stop scanning once the oldest supported work is found", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.registerAgent({ id: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"] });
+  const update = store.db.prepare("UPDATE jobs SET created_at = ?, payload = ? WHERE id = ?");
+  const create = (id, offset, {
+    targetAgent = "worker", claimant = null, capability = "agent.task", storedPayload = '{"prompt":"inspect"}'
+  } = {}) => {
+    store.createJob({ id, kind: "agent.task", requestedBy: "operator", targetAgent, requiredCapability: capability });
+    if (claimant) store.claimJob(id, claimant);
+    update.run(new Date(Date.UTC(2000, 0, 1, 0, 0, 0, offset)).toISOString(), storedPayload, id);
+  };
+  create("unsupported", 0, { capability: "network.probe" });
+  create("unreadable", 1, { claimant: "worker", storedPayload: "{" });
+  create("other-claim", 2, { targetAgent: null, claimant: "other" });
+  const nested = `${"[".repeat(1100)}0${"]".repeat(1100)}`;
+  create("legacy-untargeted", 3, {
+    targetAgent: null, claimant: "worker", storedPayload: `{"prompt":"legacy","context":${nested}}`
+  });
+  create("targeted-running", 4, { claimant: "worker" });
+  create("targeted-queued", 5);
+  create("tied-queued", 6);
+  create("tied-untargeted", 6, { targetAgent: null, claimant: "worker" });
+  for (let index = 0; index < 20; index++) {
+    create(`later-queued-${index}`, 7 + index);
+    create(`later-running-${index}`, 7 + index, { claimant: "worker" });
+    create(`later-untargeted-${index}`, 7 + index, { targetAgent: null, claimant: "worker" });
+  }
+
+  let checked = 0;
+  // Every fixture ID is valid. Count checks instead of timing the SQLite query.
+  store.db.function("relay_addressable_id", { deterministic: true, directOnly: true }, (_id, _bytes, _limit) => {
+    checked += 1;
+    return 1;
+  });
+  for (const projection of [{ idsOnly: true }, { idsOnly: true, includeJobState: true }, {}]) {
+    checked = 0;
+    const { jobs } = store.getPendingWork("worker", 5, { supportedJobsOnly: true, ...projection });
+    assert.deepEqual(jobs.slice(0, 3).map(({ id }) => id), ["legacy-untargeted", "targeted-running", "targeted-queued"]);
+    assert.deepEqual(jobs.slice(3).map(({ id }) => id).sort(), ["tied-queued", "tied-untargeted"]);
+    const [first] = jobs;
+    if (projection.includeJobState) {
+      assert.deepEqual(first, { id: "legacy-untargeted", status: "running", attempts: 1 });
+    } else if (projection.idsOnly) {
+      assert.deepEqual(first, { id: "legacy-untargeted" });
+    } else {
+      assert.equal(first.payload.prompt, "legacy");
+    }
+    assert.ok(checked <= 18, `checked ${checked} job IDs for a page of five`);
+  }
+});
+
 test("filtered replay includes valid deeply nested jobs from older databases", (t) => {
   const store = new Store(":memory:");
   t.after(() => store.close());

@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { chmod, lstat, mkdir, open, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { preparePrivateLockFile, sqliteFilename } from "../src/files.js";
 
 const execFileAsync = promisify(execFile);
@@ -23,12 +23,20 @@ export async function backupDatabase({
   const keep = Math.max(1, Number.isFinite(retention) ? Math.floor(retention) : 7);
   const timestamp = clock().getTime();
   await mkdir(backupDir, { recursive: true, mode: 0o700 });
+  // The lock and snapshot must stay in one physical directory if a symlink changes.
+  const directory = await realpath(backupDir);
+  const directoryIdentity = await stat(directory, { bigint: true });
+  const checkDestination = async () => {
+    await checkBackupDirectory(backupDir, directoryIdentity);
+    if (directory !== backupDir) await checkBackupDirectory(directory, directoryIdentity);
+  };
   const sourceIdentity = await readSourceIdentity(dbPath);
   let source;
   let release;
   let ownedPartialPath;
   try {
-    release = acquireMutex(path.join(backupDir, ".backup-lock.sqlite"));
+    release = acquireMutex(path.join(directory, ".backup-lock.sqlite"));
+    await checkDestination();
     const currentSource = await checkSourceForBackup(dbPath, sourceIdentity);
     source = new DatabaseSync(sqliteFilename(dbPath), { readOnly: true });
     source.exec("PRAGMA busy_timeout = 5000;");
@@ -40,32 +48,40 @@ export async function backupDatabase({
       throw new Error("source database file is empty");
     }
     const sourceHasSchema = hasSchema(source);
-    await cleanPartialBackups(backupDir, dbPath, sourceIdentity);
-    const { backupPath, partialPath } = await findBackupPaths(backupDir, timestamp, sourceIdentity);
+    await cleanPartialBackups(directory, dbPath, sourceIdentity, checkDestination);
+    const { backupPath, partialPath } = await findBackupPaths(directory, timestamp, sourceIdentity);
+    await checkDestination();
     await writeFile(partialPath, "", { flag: "wx", mode: 0o600 });
     ownedPartialPath = partialPath;
     source.exec(`VACUUM INTO '${escapeSqlString(sqliteFilename(partialPath))}'`);
     source.close();
     source = null;
 
+    await checkDestination();
     const integrity = verifyIntegrity(partialPath, sourceHasSchema);
     if (integrity !== "ok") throw new Error(`backup integrity check failed: ${integrity}`);
     await chmod(partialPath, 0o600);
     await syncPath(partialPath, "r+");
     // A writer could change journal mode after the source was opened.
     await checkSourceForBackup(dbPath, sourceIdentity);
+    await checkDestination();
     await rename(partialPath, backupPath);
     ownedPartialPath = null;
-    if (process.platform === "darwin" || process.platform === "linux") await syncPath(backupDir, "r");
+    await checkDestination();
+    if (process.platform === "darwin" || process.platform === "linux") await syncPath(directory, "r");
 
-    const removed = await pruneBackups(backupDir, keep, path.basename(backupPath), dbPath, sourceIdentity);
-    return { path: backupPath, integrity, removed, retained: keep };
+    const backupName = path.basename(backupPath);
+    const removed = await pruneBackups(directory, keep, backupName, dbPath, sourceIdentity, checkDestination);
+    await checkDestination();
+    return { path: path.join(backupDir, backupName), integrity, removed, retained: keep };
   } finally {
     try {
       source?.close();
     } finally {
       try {
-        if (ownedPartialPath) await unlink(ownedPartialPath).catch(() => {});
+        if (ownedPartialPath) {
+          await checkBackupDirectory(directory, directoryIdentity).then(() => unlink(ownedPartialPath)).catch(() => {});
+        }
       } finally { release?.(); }
     }
   }
@@ -92,6 +108,11 @@ async function statIfExists(readStat, filename) {
     if (error.code !== "ENOENT") throw error;
     return null;
   }
+}
+
+async function checkBackupDirectory(directory, expected) {
+  const identity = await statIfExists(stat, directory);
+  if (!identity || !sameFile(identity, expected)) throw new Error("backup directory was replaced during backup");
 }
 
 async function syncPath(filename, flags) {
@@ -171,7 +192,7 @@ function sameFile(left, right) {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
-async function cleanPartialBackups(backupDir, dbPath, sourceIdentity) {
+async function cleanPartialBackups(backupDir, dbPath, sourceIdentity, checkDestination) {
   for (const entry of await readdir(backupDir, { withFileTypes: true })) {
     if (!entry.isFile()) continue;
     const isJournal = entry.name.endsWith(ROLLBACK_JOURNAL_SUFFIX);
@@ -186,6 +207,7 @@ async function cleanPartialBackups(backupDir, dbPath, sourceIdentity) {
       if (partial && sameFile(partial, sourceIdentity)) continue;
     }
     await readSourceIdentity(dbPath, sourceIdentity);
+    await checkDestination();
     await unlink(filename);
   }
 }
@@ -208,7 +230,7 @@ function verifyIntegrity(filename, sourceHasSchema) {
   }
 }
 
-async function pruneBackups(backupDir, retention, currentBackup, dbPath, sourceIdentity) {
+async function pruneBackups(backupDir, retention, currentBackup, dbPath, sourceIdentity, checkDestination) {
   await readSourceIdentity(dbPath, sourceIdentity);
   const names = [];
   for (const entry of await readdir(backupDir, { withFileTypes: true })) {
@@ -219,9 +241,13 @@ async function pruneBackups(backupDir, retention, currentBackup, dbPath, sourceI
   names.sort().reverse();
   names.unshift(currentBackup);
   const removed = [];
-  for (const name of names.slice(0, retention)) await chmod(path.join(backupDir, name), 0o600);
+  for (const name of names.slice(0, retention)) {
+    await checkDestination();
+    await chmod(path.join(backupDir, name), 0o600);
+  }
   for (const name of names.slice(retention)) {
     await readSourceIdentity(dbPath, sourceIdentity);
+    await checkDestination();
     await unlink(path.join(backupDir, name));
     removed.push(name);
   }

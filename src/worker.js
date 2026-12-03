@@ -52,11 +52,13 @@ export class Worker {
       this.startupPromise = (async () => {
         await this.registerOnStartup();
         if (this.stopped) return;
+        const logRecoveryError = (error) => { if (!this.stopped) this.logger.error(error); };
         this.heartbeatTimer = setInterval(() => {
-          this.sendHeartbeat().catch((error) => { if (!this.stopped) this.logger.error(error); });
-          this.reconcileWork().catch((error) => { if (!this.stopped) this.logger.error(error); });
+          this.sendHeartbeat().catch(logRecoveryError);
+          if (!this.activeJobReconciliationPromise) this.reconcileActiveJobs().catch(logRecoveryError);
+          if (!this.replayPromise) this.reconcilePendingWork().catch(logRecoveryError);
           if (!this.outcomeReconciliationPromise) {
-            this.reconcileCachedJobOutcomes().catch((error) => { if (!this.stopped) this.logger.error(error); });
+            this.reconcileCachedJobOutcomes().catch(logRecoveryError);
           }
         }, 15000);
         this.connectionPromise = this.connectEvents({ registered: true });
@@ -90,8 +92,8 @@ export class Worker {
     this.abortController.abort();
     this.pendingWork.clear();
     await Promise.allSettled([
-      this.startupPromise, this.registrationPromise, this.connectionPromise, this.heartbeatPromise, this.reconciliationPromise,
-      this.outcomeReconciliationPromise, this.replayPromise, this.drainPromise
+      this.startupPromise, this.registrationPromise, this.connectionPromise, this.heartbeatPromise,
+      this.activeJobReconciliationPromise, this.outcomeReconciliationPromise, this.replayPromise, this.drainPromise
     ]);
   }
 
@@ -151,12 +153,23 @@ export class Worker {
     return this.heartbeatPromise;
   }
 
-  reconcileWork() {
+  async reconcileWork() {
+    const passes = await Promise.allSettled([this.reconcileActiveJobs(), this.reconcilePendingWork()]);
+    throwRecoveryErrors(passes.flatMap((pass) => pass.status === "rejected" ? [pass.reason] : []));
+  }
+
+  reconcileActiveJobs() {
     if (this.stopped) return Promise.resolve();
-    if (!this.reconciliationPromise) {
-      this.reconciliationPromise = this.reconcile().finally(() => { this.reconciliationPromise = null; });
+    if (!this.activeJobReconciliationPromise) {
+      this.activeJobReconciliationPromise = this.checkActiveJobs().finally(() => { this.activeJobReconciliationPromise = null; });
     }
-    return this.reconciliationPromise;
+    return this.activeJobReconciliationPromise;
+  }
+
+  reconcilePendingWork() {
+    if (this.stopped) return Promise.resolve();
+    for (const id of this.messageReplies.keys()) this.enqueueWork("message", { id });
+    return this.replayPending();
   }
 
   reconcileCachedJobOutcomes() {
@@ -167,7 +180,7 @@ export class Worker {
     return this.outcomeReconciliationPromise;
   }
 
-  async reconcile() {
+  async checkActiveJobs() {
     const errors = [];
     for (const [id, active] of [...this.jobControllers]) {
       if (active.attempts === Infinity) continue;
@@ -181,12 +194,6 @@ export class Worker {
         else if (this.stopped) throw error;
         else errors.push(error);
       }
-    }
-    for (const id of this.messageReplies.keys()) this.enqueueWork("message", { id });
-    try {
-      await this.replayPending();
-    } catch (error) {
-      errors.push(error);
     }
     throwRecoveryErrors(errors);
   }

@@ -393,19 +393,27 @@ export class Store {
     const jobColumns = idsOnly && includeJobState ? "id, status, attempts" : columns;
     const jobPayloadFilter = !idsOnly && !agent ? `AND ${readableJsonSql("payload")}` : "";
     const jobResultFilter = !idsOnly || agent ? `AND (result IS NULL OR result = '' OR ${readableJsonSql("result")})` : "";
-    // Keep the status conditions in both branches so SQLite can use the target and status index.
-    const jobs = this.db.prepare(`
-      SELECT ${jobColumns} FROM jobs
-      WHERE (
-        (target_agent = :agentId AND status IN ('queued', 'running'))
-        OR (target_agent IS NULL AND status = 'running' AND claimed_by = :agentId)
-      )
+    const orderedColumns = idsOnly ? `${jobColumns}, created_at` : jobColumns;
+    // Merge oldest-first index scans so SQLite can stop once the page is full.
+    const jobQueries = [
+      "target_agent = :agentId AND status = 'queued'",
+      "target_agent = :agentId AND status = 'running'",
+      "target_agent IS NULL AND status = 'running' AND claimed_by = :agentId"
+    ].map((scope) => `
+      SELECT ${orderedColumns} FROM jobs
+      WHERE ${scope}
         AND ${ADDRESSABLE_JOB_ID}
         ${jobSupportFilter}
         ${jobPayloadFilter}
         ${jobResultFilter}
+    `);
+    const jobs = this.db.prepare(`
+      SELECT ${jobColumns} FROM (
+        ${jobQueries.join("UNION ALL")}
+        ORDER BY created_at ASC
+        LIMIT :limit
+      )
       ORDER BY created_at ASC
-      LIMIT :limit
     `).all(jobParameters).map((row) => idsOnly ? { ...row } : this.#job(row));
     return { messages, jobs };
   }
