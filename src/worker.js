@@ -260,7 +260,13 @@ export class Worker {
     if (!data || typeof data !== "object") return;
     if ((event === "job.created" || event === "job.queued") && data.target_agent === this.agentId) {
       const active = this.jobControllers.get(data.id);
-      if (active && data.status === "queued" && data.attempts >= active.attempts) active.controller.abort();
+      if (active && data.status === "queued") {
+        if (active.attempts === Infinity && Number.isSafeInteger(data.attempts)) {
+          active.lastQueuedAttempt = Math.max(active.lastQueuedAttempt, data.attempts);
+        } else if (data.attempts >= active.attempts) {
+          active.controller.abort();
+        }
+      }
       const outcome = this.jobOutcomes.get(data.id);
       if (outcome && data.status === "queued" && data.attempts >= outcome.attempts) this.jobOutcomes.delete(data.id);
       this.enqueueWork("job", data);
@@ -336,7 +342,7 @@ export class Worker {
           || typeof message.sender !== "string" || !message.sender.trim() || !Object.hasOwn(message, "payload")) {
         throw new Error("delivery returned an incomplete message");
       }
-      const body = message.payload?.body ?? stringifyRelayJson(message.payload);
+      const body = formatMessageBody(message.payload);
       this.logger.log(`[${this.agentId}] message from ${message.sender}: ${body}`);
       if (this.repliesToMessages && messageTypeExpectsReply(message.type)) {
         validateAgentId(message.sender, "message reply address");
@@ -410,12 +416,14 @@ export class Worker {
       controller,
       claimToken: cachedOutcome?.claimToken ?? null,
       attempts: cachedOutcome?.attempts ?? Infinity,
+      lastQueuedAttempt: -1,
       deliveringOutcome: false,
       replayAfterDelivery: false,
       hasPendingHint
     };
     this.jobControllers.set(job.id, active);
     const signal = AbortSignal.any([this.abortController.signal, controller.signal]);
+    let replayClaim = false;
     try {
       if (cachedOutcome) {
         await this.deliverJobOutcome(job.id, cachedOutcome, active, signal);
@@ -433,6 +441,7 @@ export class Worker {
           this.jobOutcomes.delete(job.id);
           return;
         }
+        replayClaim = error.status === undefined && active.lastQueuedAttempt > 0;
         throw error;
       }
       if (!claimed.job) return;
@@ -440,7 +449,8 @@ export class Worker {
       active.claimToken = job.claim_token;
       active.attempts = job.attempts;
       active.hasPendingHint = false;
-      if (signal.aborted) return;
+      replayClaim = active.lastQueuedAttempt >= active.attempts;
+      if (signal.aborted || replayClaim) return;
       let outcome = this.jobOutcomes.get(job.id);
       if (outcome?.claimToken !== job.claim_token || outcome?.attempts !== job.attempts) outcome = null;
       if (!outcome) {
@@ -466,7 +476,7 @@ export class Worker {
     } finally {
       this.activeJobs.delete(job.id);
       this.jobControllers.delete(job.id);
-      if (active.replayAfterDelivery && active.hasPendingHint && !signal.aborted) this.enqueueWork("job", job);
+      if (!signal.aborted && (replayClaim || (active.replayAfterDelivery && active.hasPendingHint))) this.enqueueWork("job", job);
     }
   }
 
@@ -527,6 +537,16 @@ export class Worker {
       ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
       "x-agent-id": this.agentId
     };
+  }
+}
+
+function formatMessageBody(payload) {
+  const body = payload?.body;
+  if (body == null) return stringifyRelayJson(payload);
+  try {
+    return String(body);
+  } catch {
+    return stringifyRelayJson(body);
   }
 }
 

@@ -99,6 +99,39 @@ test("fractional and non-finite inbox limits cannot break SQLite reads", (t) => 
   }
 });
 
+test("reopening an older inbox enables indexed newest-first reads", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-inbox-index-"));
+  let reopened;
+  t.after(async () => {
+    reopened?.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const filename = path.join(root, "relay.db");
+  const original = new Store(filename);
+  try {
+    original.db.exec("DROP INDEX IF EXISTS messages_recipient_created");
+    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+    for (const [id, recipient] of [["old", "worker"], ["unrelated", "other"]]) {
+      original.createMessage({ id, sender: "operator", recipient });
+    }
+    t.mock.timers.tick(1);
+    for (const id of ["same-time-first", "same-time-last"]) {
+      original.createMessage({ id, sender: "operator", recipient: "worker" });
+    }
+    original.acknowledgeMessage("same-time-first");
+  } finally {
+    original.close();
+  }
+
+  reopened = new Store(filename);
+  assert.deepEqual(reopened.getMessages("worker", 2).map(({ id }) => id), ["same-time-last", "same-time-first"]);
+  const plan = reopened.db.prepare(`
+    EXPLAIN QUERY PLAN SELECT * FROM messages WHERE recipient = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+  `).all("worker", 2).map(({ detail }) => detail);
+  assert.ok(plan.some((detail) => detail.includes("messages_recipient_created")), plan.join("\n"));
+  assert.ok(plan.every((detail) => !detail.includes("TEMP B-TREE")), plan.join("\n"));
+});
+
 test("opening an older database migrates claims without losing a running job", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-migration-"));
   t.after(() => rm(root, { recursive: true, force: true }));

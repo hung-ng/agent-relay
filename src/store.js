@@ -82,6 +82,8 @@ export class Store {
 
       CREATE INDEX IF NOT EXISTS messages_recipient_status
         ON messages(recipient, status, created_at);
+      CREATE INDEX IF NOT EXISTS messages_recipient_created
+        ON messages(recipient, created_at);
       CREATE INDEX IF NOT EXISTS jobs_status_created
         ON jobs(status, created_at);
       CREATE INDEX IF NOT EXISTS jobs_target_status_created
@@ -306,7 +308,7 @@ export class Store {
     const rows = this.db.prepare(`
       SELECT * FROM messages
       WHERE recipient = ?
-      ORDER BY created_at DESC
+      ORDER BY created_at DESC, rowid DESC
       LIMIT ?
     `).all(recipient, normalizeLimit(limit));
     return rows.map((row) => this.#message(row));

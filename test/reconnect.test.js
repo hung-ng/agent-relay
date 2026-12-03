@@ -504,26 +504,30 @@ test("a worker checks which request owns an existing reply on the same route", a
 });
 
 test("a worker can use deeply nested legacy message JSON as the prompt", async (t) => {
-  const app = createServer({ dbPath: ":memory:", token: "" });
-  const worker = new Worker({
-    serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", logger: { log() {} }
+  for (const field of ["context", "body"]) await t.test(`nested ${field}`, async (t) => {
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", logger: { log() {} }
+    });
+    t.after(async () => { await worker.stop(); app.close(); });
+    mockTransport(t, app);
+    const message = app.store.createMessage({ sender: "operator", recipient: "worker", type: "request" });
+    const depth = 6_400;
+    const context = `${"[".repeat(depth)}"client context"${"]".repeat(depth)}`;
+    app.store.db.prepare("UPDATE messages SET payload = ? WHERE id = ?").run(`{"${field}":${context}}`, message.id);
+    let prompt;
+    worker.runAgentTask = async (input) => { prompt = input.prompt; return { stdout: "result" }; };
+
+    await worker.handleMessage(message);
+
+    assert.equal(app.store.getMessage(message.id).status, "acknowledged");
+    assert.equal(app.store.getMessages("operator")[0].payload.body, "result");
+    if (field === "body" && prompt === "client context") return;
+    const decoded = JSON.parse(prompt);
+    let nested = field === "body" ? decoded : decoded.context;
+    for (let level = 0; level < depth; level += 1) nested = nested[0];
+    assert.equal(nested, "client context");
   });
-  t.after(async () => { await worker.stop(); app.close(); });
-  mockTransport(t, app);
-  const message = app.store.createMessage({ sender: "operator", recipient: "worker", type: "request" });
-  const depth = 6_400;
-  const context = `${"[".repeat(depth)}"client context"${"]".repeat(depth)}`;
-  app.store.db.prepare("UPDATE messages SET payload = ? WHERE id = ?").run(`{"context":${context}}`, message.id);
-  let prompt;
-  worker.runAgentTask = async (input) => { prompt = input.prompt; return { stdout: "result" }; };
-
-  await worker.handleMessage(message);
-
-  assert.equal(app.store.getMessage(message.id).status, "acknowledged");
-  assert.equal(app.store.getMessages("operator")[0].payload.body, "result");
-  let nested = JSON.parse(prompt).context;
-  for (let level = 0; level < depth; level += 1) nested = nested[0];
-  assert.equal(nested, "client context");
 });
 
 test("worker replay skips jobs for capabilities it no longer advertises", async (t) => {
@@ -691,6 +695,83 @@ test("resending a cached failure wakes the worker for the next attempt", async (
   assert.deepEqual(requests.map(({ path }) => path).filter((path) => path.startsWith(`${route}/`)), [
     `${route}/claim`, `${route}/fail`, `${route}/fail`, `${route}/claim`, `${route}/complete`
   ]);
+});
+
+test("queued events received during a claim preserve the current attempt", async (t) => {
+  const cases = [
+    { name: "delayed creation", requeue: false, loseResponse: false },
+    { name: "requeued attempt", requeue: true, loseResponse: false },
+    { name: "lost claim response after requeue", requeue: true, loseResponse: true },
+    { name: "lost claim response after creation", requeue: false, loseResponse: true }
+  ];
+  for (const { name, requeue, loseResponse } of cases) await t.test(name, async (t) => {
+    const start = Date.UTC(2026, 9, 23);
+    t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: start });
+    const app = createServer({ dbPath: ":memory:", token: "" });
+    const errors = [];
+    const worker = new Worker({
+      serverUrl: "http://bus", agentId: "worker", hostId: "host", kind: "codex", capabilities: ["agent.task"],
+      logger: { log() {}, error(error) { errors.push(String(error)); } }
+    });
+    const releaseClaim = Promise.withResolvers();
+    const firstClaim = Promise.withResolvers();
+    t.after(async () => { releaseClaim.resolve(); await worker.stop(); app.close(); });
+    const requests = mockTransport(t, app);
+    const route = "/v1/jobs/claim-race";
+    let claimResponses = 0;
+    const request = worker.request.bind(worker);
+    worker.request = async (path, options) => {
+      const result = await request(path, options);
+      if (path === `${route}/claim` && ++claimResponses === 1) {
+        firstClaim.resolve(result.job);
+        await releaseClaim.promise;
+        if (loseResponse) throw new TypeError("claim response lost");
+      }
+      return result;
+    };
+    const executions = [];
+    worker.runAgentTask = async ({ prompt }) => {
+      const job = app.store.getJob("claim-race");
+      executions.push({ attempts: job.attempts, status: job.status });
+      return { stdout: prompt };
+    };
+
+    await advanceTime(t, 5_000);
+    await worker.start();
+    await nextTurn();
+    const { job } = await jsonRequest(app, "POST", "/v1/jobs", {
+      id: "claim-race", kind: "agent.task", requested_by: "operator", target_agent: "worker", payload: { prompt: "work" }
+    });
+    const claimed = await firstClaim.promise;
+    assert.equal(claimed.attempts, 1);
+    assert.ok(claimed.claim_token);
+    if (requeue) {
+      app.store.db.prepare("UPDATE agents SET last_seen = ? WHERE id = ?").run(new Date(start - 35_001).toISOString(), "worker");
+      await advanceTime(t, 10_000);
+      assert.equal(app.store.getJob(job.id).status, "queued");
+      await worker.sendHeartbeat();
+    }
+
+    worker.handleEvent({ event: "job.created", data: job });
+    releaseClaim.resolve();
+    await worker.drainPromise;
+
+    const attempts = requeue ? 2 : 1;
+    const current = app.store.getJob(job.id);
+    const jobRequests = requests.filter(({ path }) => path.startsWith(`${route}/`)).map(({ path }) => path);
+    const expectedRequests = Array(attempts).fill(`${route}/claim`);
+    assert.equal(current.attempts, attempts);
+    if (!requeue && loseResponse) {
+      assert.deepEqual(executions, []);
+      assert.equal(current.status, "running");
+    } else {
+      assert.deepEqual(executions, [{ attempts, status: "running" }]);
+      assert.equal(current.status, "completed");
+      expectedRequests.push(`${route}/complete`);
+    }
+    assert.deepEqual(jobRequests, expectedRequests);
+    assert.deepEqual(errors, loseResponse ? ["agent-relay job claim-race: claim response lost"] : []);
+  });
 });
 
 test("pending work replays a requeued job while its old result is being retried", async (t) => {
