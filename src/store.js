@@ -124,6 +124,9 @@ export class Store {
     });
     // The callback reads legacy text the same way message delivery does, including truncation at NUL.
     this.db.function("relay_message_type_expects_reply", options, (type) => Number(messageTypeExpectsReply(type)));
+    this.db.function("relay_supports_capability", options, (capabilities, required) =>
+      Number(supportsCapability(JSON.parse(capabilities), required))
+    );
   }
 
   close() {
@@ -291,7 +294,7 @@ export class Store {
     return rows.map((row) => this.#message(row));
   }
 
-  getPendingWork(agentId, limit = 50, { idsOnly = false, replyableOnly = false } = {}) {
+  getPendingWork(agentId, limit = 50, { idsOnly = false, replyableOnly = false, supportedJobsOnly = false } = {}) {
     validateAgentId(agentId);
     const boundedLimit = normalizeLimit(limit);
     const columns = idsOnly ? "id" : "*";
@@ -303,13 +306,18 @@ export class Store {
       ORDER BY created_at ASC
       LIMIT ?
     `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#message(row));
+    const capabilityFilter = supportedJobsOnly
+      ? "AND relay_supports_capability((SELECT capabilities FROM agents WHERE id = ?), required_capability)"
+      : "";
+    const jobParameters = supportedJobsOnly ? [agentId, agentId, boundedLimit] : [agentId, boundedLimit];
     const jobs = this.db.prepare(`
       SELECT ${columns} FROM jobs
       WHERE target_agent = ? AND status IN ('queued', 'running')
         AND ${ADDRESSABLE_JOB_ID}
+        ${capabilityFilter}
       ORDER BY created_at ASC
       LIMIT ?
-    `).all(agentId, boundedLimit).map((row) => idsOnly ? { id: row.id } : this.#job(row));
+    `).all(...jobParameters).map((row) => idsOnly ? { id: row.id } : this.#job(row));
     return { messages, jobs };
   }
 

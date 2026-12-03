@@ -129,7 +129,8 @@ export function createServer({
         const limit = url.searchParams.get("limit");
         const idsOnly = url.searchParams.get("ids_only") === "1";
         const replyableOnly = url.searchParams.get("replyable_only") === "1";
-        return sendJson(response, 200, store.getPendingWork(agentId, limit, { idsOnly, replyableOnly }));
+        const supportedJobsOnly = url.searchParams.get("supported_jobs_only") === "1";
+        return sendJson(response, 200, store.getPendingWork(agentId, limit, { idsOnly, replyableOnly, supportedJobsOnly }));
       }
       const messageAction = url.pathname.match(/^\/v1\/messages\/([^/]+)\/(ack|deliver)$/);
       if (messageAction && request.method === "POST") {

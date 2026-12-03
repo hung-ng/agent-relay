@@ -84,6 +84,50 @@ test("a backup rejects a missing source without creating an empty database", asy
   assert.deepEqual(await readdir(backupDir), []);
 });
 
+test("backup keeps the previous snapshot if the new snapshot cannot be flushed", async (t) => {
+  const targets = ["snapshot file"];
+  if (["darwin", "linux"].includes(process.platform)) targets.push("backup directory");
+
+  for (const target of targets) {
+    await t.test(target, async (t) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-backup-sync-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const dbPath = path.join(root, "relay.db");
+      const backupDir = path.join(root, "backups");
+      new Store(dbPath).close();
+      const previous = await backupDatabase({
+        dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-20T12:00:00.000Z")
+      });
+      const previousContents = await readFile(previous.path);
+      const partial = path.join(backupDir, "agent-relay-20261021T120000000Z.db.partial");
+      const failedPath = target === "snapshot file" ? partial : backupDir;
+      const open = fs.open;
+      const openBackup = t.mock.method(fs, "open", async (filename, ...options) => {
+        const handle = await open(filename, ...options);
+        if (filename === failedPath) {
+          return {
+            sync: async () => { throw new Error(`${target} sync failed`); },
+            close: () => handle.close()
+          };
+        }
+        return handle;
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(backupDatabase({
+          dbPath, backupDir, retention: 1, clock: () => new Date("2026-10-21T12:00:00.000Z")
+        }), { message: `${target} sync failed` });
+      } finally {
+        openBackup.mock.restore();
+        syncBuiltinESMExports();
+      }
+
+      assert.deepEqual(await readFile(previous.path), previousContents);
+      await assert.rejects(access(partial), { code: "ENOENT" });
+    });
+  }
+});
+
 test("an empty source file cannot displace the last backup", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-empty-backup-"));
   t.after(() => rm(root, { recursive: true, force: true }));

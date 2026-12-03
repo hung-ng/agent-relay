@@ -39,16 +39,23 @@ export class Worker {
     this.reconnectDelayMs = 1000;
   }
 
-  async start() {
-    await this.register();
-    this.heartbeatTimer = setInterval(() => {
-      this.sendHeartbeat().catch((error) => { if (!this.stopped) this.logger.error(error); });
-      this.reconcileWork().catch((error) => { if (!this.stopped) this.logger.error(error); });
-      if (!this.outcomeReconciliationPromise) {
-        this.reconcileCachedJobOutcomes().catch((error) => { if (!this.stopped) this.logger.error(error); });
-      }
-    }, 15000);
-    this.connectionPromise = this.connectEvents();
+  start() {
+    if (this.stopped || this.heartbeatTimer) return Promise.resolve();
+    if (!this.startupPromise) {
+      this.startupPromise = (async () => {
+        await this.register();
+        if (this.stopped) return;
+        this.heartbeatTimer = setInterval(() => {
+          this.sendHeartbeat().catch((error) => { if (!this.stopped) this.logger.error(error); });
+          this.reconcileWork().catch((error) => { if (!this.stopped) this.logger.error(error); });
+          if (!this.outcomeReconciliationPromise) {
+            this.reconcileCachedJobOutcomes().catch((error) => { if (!this.stopped) this.logger.error(error); });
+          }
+        }, 15000);
+        this.connectionPromise = this.connectEvents();
+      })().finally(() => { this.startupPromise = null; });
+    }
+    return this.startupPromise;
   }
 
   async stop() {
@@ -57,7 +64,7 @@ export class Worker {
     this.abortController.abort();
     this.pendingWork.clear();
     await Promise.allSettled([
-      this.connectionPromise, this.heartbeatPromise, this.reconciliationPromise,
+      this.startupPromise, this.connectionPromise, this.heartbeatPromise, this.reconciliationPromise,
       this.outcomeReconciliationPromise, this.replayPromise, this.drainPromise
     ]);
   }
@@ -233,7 +240,7 @@ export class Worker {
 
   async readPending() {
     const replyableOnly = this.repliesToMessages ? "&replyable_only=1" : "";
-    const pending = await this.request(`/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=200&ids_only=1${replyableOnly}`);
+    const pending = await this.request(`/v1/pending?agent_id=${encodeURIComponent(this.agentId)}&limit=200&ids_only=1&supported_jobs_only=1${replyableOnly}`);
     for (const message of pending.messages ?? []) this.enqueueWork("message", message);
     for (const job of pending.jobs ?? []) this.enqueueWork("job", job);
   }

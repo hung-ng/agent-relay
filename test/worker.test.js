@@ -7,6 +7,48 @@ import os from "node:os";
 import path from "node:path";
 import { Worker, agentTaskArgs, runProcess } from "../src/worker.js";
 
+test("concurrent worker starts share one registration and event stream", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+  t.after(() => worker.stop());
+  const registration = Promise.withResolvers();
+  const register = t.mock.method(worker, "register", () => registration.promise);
+  const connect = t.mock.method(worker, "connectEvents", async () => {});
+  const heartbeat = t.mock.method(worker, "sendHeartbeat", async () => {});
+  t.mock.method(worker, "reconcileWork", async () => {});
+  t.mock.method(worker, "reconcileCachedJobOutcomes", async () => {});
+
+  const starts = [worker.start(), worker.start()];
+  registration.resolve();
+  await Promise.all(starts);
+  await worker.start();
+  t.mock.timers.tick(15_000);
+
+  assert.equal(register.mock.callCount(), 1);
+  assert.equal(connect.mock.callCount(), 1);
+  assert.equal(heartbeat.mock.callCount(), 1);
+});
+
+test("stopping during registration prevents the worker timer and stream from starting", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const worker = new Worker({ serverUrl: "http://bus", agentId: "worker", hostId: "host" });
+  const registration = Promise.withResolvers();
+  const register = t.mock.method(worker, "register", () => registration.promise);
+  const connect = t.mock.method(worker, "connectEvents", async () => {});
+  const heartbeat = t.mock.method(worker, "sendHeartbeat", async () => {});
+
+  const starting = worker.start();
+  const stopping = worker.stop();
+  registration.resolve();
+  await Promise.all([starting, stopping]);
+  await worker.start();
+  t.mock.timers.tick(15_000);
+
+  assert.equal(register.mock.callCount(), 1);
+  assert.equal(connect.mock.callCount(), 0);
+  assert.equal(heartbeat.mock.callCount(), 0);
+});
+
 test("read-only Codex tasks use the installed noninteractive policy", () => {
   assert.deepEqual(agentTaskArgs("codex", { execution_mode: "read_only", prompt: "inspect" }), [
     "exec",

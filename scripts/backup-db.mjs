@@ -2,7 +2,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { chmod, mkdir, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 
 const BACKUP_FILENAME = /^agent-relay-\d{8}T\d{9}Z\.db$/;
 const PARTIAL_SUFFIX = ".partial";
@@ -47,8 +47,11 @@ export async function backupDatabase({
     const integrity = verifyIntegrity(partialPath, sourceHasSchema);
     if (integrity !== "ok") throw new Error(`backup integrity check failed: ${integrity}`);
     await chmod(partialPath, 0o600);
+    await syncPath(partialPath, "r+");
     await readSourceIdentity(dbPath, sourceIdentity);
     await rename(partialPath, backupPath);
+    ownsPartial = false;
+    if (process.platform === "darwin" || process.platform === "linux") await syncPath(backupDir, "r");
 
     const removed = await pruneBackups(backupDir, keep, path.basename(backupPath), dbPath, sourceIdentity);
     return { path: backupPath, integrity, removed, retained: keep };
@@ -60,6 +63,15 @@ export async function backupDatabase({
         if (ownsPartial) await unlink(partialPath).catch(() => {});
       } finally { release?.(); }
     }
+  }
+}
+
+async function syncPath(filename, flags) {
+  const handle = await open(filename, flags);
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
   }
 }
 

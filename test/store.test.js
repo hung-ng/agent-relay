@@ -394,6 +394,26 @@ test("replyable pending work skips unroutable legacy requests before limiting th
   assert.equal(store.getMessage("legacy-1").status, "queued");
 });
 
+test("pending work can exclude jobs outside the registered capabilities", (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.registerAgent({ id: "worker", hostId: "host", capabilities: ["active-capability"] });
+  for (const [id, requiredCapability] of [
+    ["unsupported", "retired-capability"],
+    ["blank", " \t"],
+    ["legacy", null],
+    ["supported", "\u00a0active-capability\t"]
+  ]) {
+    store.createJob({ id, kind: "agent.task", requestedBy: "operator", targetAgent: "worker", requiredCapability });
+  }
+  store.db.prepare("UPDATE jobs SET created_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run("unsupported");
+
+  const unfiltered = store.getPendingWork("worker", 1, { idsOnly: true });
+  assert.deepEqual(unfiltered.jobs, [{ id: "unsupported" }]);
+  const filtered = store.getPendingWork("worker", 2, { supportedJobsOnly: true });
+  assert.deepEqual(new Set(filtered.jobs.map(({ id }) => id)), new Set(["legacy", "supported"]));
+});
+
 test("pending recovery accepts Unicode IDs in UTF-16 databases", async (t) => {
   for (const encoding of ["UTF-16le", "UTF-16be"]) await t.test(encoding, async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "agent-relay-utf16-"));
